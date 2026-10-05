@@ -15,29 +15,85 @@
  * `location` header, no body download) so only clean links enter your context.
  *
  * Authentication uses Application Default Credentials via `gcloud auth print-access-token`.
- * Configure project, region, and models with environment variables.
+ * Configure project and region with /setup-search (or environment variables).
  */
 
 import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
-const VERTEX_PROJECT_ID = process.env["VERTEX_PROJECT_ID"];
-const VERTEX_REGION = process.env["VERTEX_REGION"] ?? "eu";
-const GEMINI_MODEL_SHORT = process.env["GEMINI_MODEL_SHORT"] ?? "gemini-3.5-flash-lite";
-const GEMINI_MODEL_LONG = process.env["GEMINI_MODEL_LONG"] ?? "gemini-3.7-flash";
-const GEMINI_MODEL_FETCH = process.env["GEMINI_MODEL_FETCH"] ?? "gemini-3.1-flash-lite";
+const CONFIG_FILE = join(getAgentDir(), "vertex-gemini-search.json");
+type ModelUse = "short" | "long" | "fetch";
+type SearchConfig = { projectId?: string; region?: string; models?: Partial<Record<ModelUse, string>> };
+let saved: SearchConfig = {};
+try {
+  saved = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+} catch (err) {
+  if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+}
+let projectId = saved.projectId ?? process.env["VERTEX_PROJECT_ID"];
+let region = saved.region ?? process.env["VERTEX_REGION"] ?? "eu";
+let models: Record<ModelUse, string> = {
+  short: saved.models?.short ?? process.env["GEMINI_MODEL_SHORT"] ?? "gemini-3.5-flash-lite",
+  long: saved.models?.long ?? process.env["GEMINI_MODEL_LONG"] ?? "gemini-3.7-flash",
+  fetch: saved.models?.fetch ?? process.env["GEMINI_MODEL_FETCH"] ?? "gemini-3.1-flash-lite",
+};
 const FETCH_PROMPT = "Extract all information from this webpage into Markdown.";
 const HIGH_THINKING_LEVEL = "HIGH" as const;
-const GEMINI_ENDPOINT = (model: string) => {
-  if (!VERTEX_PROJECT_ID) {
-    throw new Error("VERTEX_PROJECT_ID is required for the Vertex AI Gemini extension.");
-  }
-
-  return `https://aiplatform.${VERTEX_REGION}.rep.googleapis.com/v1/projects/${VERTEX_PROJECT_ID}/locations/${VERTEX_REGION}/publishers/google/models/${model}:generateContent`;
+const vertexHost = (location: string) =>
+  location === "eu" || location === "us"
+    ? `aiplatform.${location}.rep.googleapis.com`
+    : location === "global"
+      ? "aiplatform.googleapis.com"
+      : `${location}-aiplatform.googleapis.com`;
+const modelPath = (model: string, location = region, project = projectId) => {
+  if (!project) throw new Error("Vertex project ID is missing. Run /setup-search in Pi.");
+  return `https://${vertexHost(location)}/v1/projects/${project}/locations/${location}/publishers/google/models/${model}`;
 };
+const GEMINI_ENDPOINT = (model: string) => `${modelPath(model)}:generateContent`;
+
+async function availableModels(project: string, location: string): Promise<string[]> {
+  const headers = { Authorization: `Bearer ${resolveAccessToken()}`, "X-Goog-User-Project": project };
+  const names = new Set<string>();
+  let pageToken = "";
+  do {
+    const url = new URL(`https://${vertexHost(location)}/v1beta1/publishers/google/models`);
+    url.searchParams.set("pageSize", "100");
+    if (pageToken) url.searchParams.set("pageToken", pageToken);
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) throw new Error(`Vertex model list failed (${response.status}). Check your credentials and region.`);
+    const data = await response.json() as {
+      publisherModels?: Array<{ name?: string; launchStage?: string }>;
+      nextPageToken?: string;
+    };
+    for (const entry of data.publisherModels ?? []) {
+      const name = entry.name?.split("/").pop();
+      if (name && /^gemini-[a-z0-9.-]+$/.test(name) &&
+          !/(?:image|embedding|tts|live|audio|video)/.test(name) &&
+          entry.launchStage !== "DEPRECATED") names.add(name);
+    }
+    pageToken = data.nextPageToken ?? "";
+  } while (pageToken);
+  return [...names].sort();
+}
+
+async function checkModel(model: string, project: string, location: string): Promise<void> {
+  const response = await fetch(`${modelPath(model, location, project)}:countTokens`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${resolveAccessToken()}`,
+      "X-Goog-User-Project": project,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "ping" }] }] }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw new Error(`Model ${model} is not available in ${location} (${response.status}).`);
+}
 const MAX_SOURCES = 6;
 const SEARCH_GROUNDING_USD_PER_1000 = Number(
   process.env["GEMINI_SEARCH_GROUNDING_USD_PER_1000"] ?? "14",
@@ -81,7 +137,9 @@ function resolveAccessToken(): string {
   if (fromEnv) return fromEnv;
 
   try {
-    return execFileSync("gcloud", ["auth", "print-access-token"], {
+    const sa = process.env["VERTEX_IMPERSONATE_SERVICE_ACCOUNT"];
+    const args = ["auth", "print-access-token", ...(sa ? [`--impersonate-service-account=${sa}`] : [])];
+    return execFileSync("gcloud", args, {
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
@@ -154,6 +212,7 @@ interface CostEstimate {
   totalUsd: number;
   totalEur: number;
   pricingNote: string;
+  pricingKnown: boolean;
 }
 
 /**
@@ -213,6 +272,7 @@ function estimateCost(params: {
     (params.usage?.thoughtsTokenCount ?? 0);
   const totalTokens = params.usage?.totalTokenCount ?? inputTokens + outputTokens;
   const pricing = modelPricingUsdPerMillion(params.model);
+  const pricingKnown = pricing.input !== 0 || pricing.output !== 0;
   const standardTokenUsd =
     (inputTokens * pricing.input + outputTokens * pricing.output) / 1_000_000;
   const tokenDiscount = params.serviceTier === "flex" ? FLEX_TOKEN_DISCOUNT : 1;
@@ -234,7 +294,8 @@ function estimateCost(params: {
     groundingUsd,
     totalUsd,
     totalEur,
-    pricingNote:
+    pricingKnown,
+    pricingNote: !pricingKnown ? "Token pricing unavailable for this model; cost estimate is incomplete." :
       (params.groundingMode === "google_search"
         ? `Google Search grounding ${params.searchQueries} × $${SEARCH_GROUNDING_USD_PER_1000}/1k queries = ${money(groundingUsd, "USD")}; `
         : "URL Context retrieval; Google Search grounding charge not included in this estimate. ") +
@@ -260,7 +321,7 @@ function summaryLine(params: {
   return (
     `◆ Gemini ${params.kind} [` +
     `${params.model}, ${params.region}, ` +
-    `${money(params.cost.totalEur, "EUR")}/${money(params.cost.totalUsd, "USD")}, ` +
+    `${params.cost.pricingKnown ? `${money(params.cost.totalEur, "EUR")}/${money(params.cost.totalUsd, "USD")}` : "token pricing unknown"}, ` +
     `${sourceLabel}, ${pricingLabel}` +
     `]`
   );
@@ -355,12 +416,7 @@ async function runGemini(
         ? `${SYSTEM_INSTRUCTION}\nThis is a COMPLEX research query. Provide a thorough, well-structured answer covering the key facets of the topic. Organize with short sections or bullet points where helpful. Aim for completeness over brevity. For technical and documentation topics, include the most useful code snippets and exact implementation details rather than only summarizing them.`
         : `${SYSTEM_INSTRUCTION}\nThis is a QUICK verification query. Answer as concisely as possible — ideally one to three sentences. Include a short exact code or configuration snippet only when it is essential to verify the answer.`;
 
-  const model =
-    detail === "long"
-      ? GEMINI_MODEL_LONG
-      : detail === "fetch"
-        ? GEMINI_MODEL_FETCH
-        : GEMINI_MODEL_SHORT;
+  const model = models[detail === "long" ? "long" : detail === "fetch" ? "fetch" : "short"];
   const flexTimeout =
     detail === "long" ? 160_000 : detail === "fetch" ? 120_000 : 60_000;
   const standardTimeout =
@@ -617,7 +673,7 @@ async function runGemini(
   });
   const provenance = summaryLine({
     model,
-    region: VERTEX_REGION,
+    region,
     cost,
     sourceCount: sources.length,
     serviceTier: usedServiceTier,
@@ -730,6 +786,58 @@ function errorResult(message: string) {
 }
 
 export default function (pi: ExtensionAPI) {
+  pi.registerCommand("setup-search", {
+    description: "Set the Vertex project ID, region, and model for web search.",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        ctx.ui.notify("Run /setup-search in interactive Pi.", "error");
+        return;
+      }
+      const inputProject = await ctx.ui.input("Vertex project ID (blank keeps current)", projectId ?? "project-id");
+      if (inputProject === undefined) return;
+      const nextProject = inputProject.trim() || projectId;
+      if (!nextProject || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(nextProject)) {
+        ctx.ui.notify("Enter a valid Google Cloud project ID (6–30 lowercase letters, digits, hyphens).", "error");
+        return;
+      }
+      const inputRegion = await ctx.ui.input("Vertex region (blank keeps current)", region);
+      if (inputRegion === undefined) return;
+      const nextRegion = inputRegion.trim() || region;
+      if (!/^[a-z][a-z0-9-]*$/.test(nextRegion)) {
+        ctx.ui.notify("Enter a valid Vertex region (for example: eu or us-central1).", "error");
+        return;
+      }
+      const nextConfig = { ...saved, projectId: nextProject, region: nextRegion };
+      writeFileSync(CONFIG_FILE, JSON.stringify(nextConfig) + "\n", { mode: 0o600 });
+      saved = nextConfig;
+      projectId = nextProject;
+      region = nextRegion;
+      flexUnavailableForSession = false;
+
+      try {
+        const choices = await availableModels(nextProject, nextRegion);
+        if (!choices.length) throw new Error(`No Gemini text models found in ${nextRegion}.`);
+        const tools: Array<[ModelUse, string]> = [["short", "web_search"], ["long", "web_research"], ["fetch", "web_fetch"]];
+        const nextModels = { ...saved.models };
+        for (const [key, tool] of tools) {
+          const keep = `Keep ${models[key]}`;
+          const model = await ctx.ui.select(`Model for ${tool}`, [keep, ...choices.filter((c) => c !== models[key])]);
+          if (!model) return;
+          if (model === keep) continue;
+          await checkModel(model, nextProject, nextRegion);
+          nextModels[key] = model;
+        }
+        const updated = { ...saved, models: nextModels };
+        writeFileSync(CONFIG_FILE, JSON.stringify(updated) + "\n", { mode: 0o600 });
+        saved = updated;
+        models = { ...models, ...nextModels };
+        ctx.ui.notify(tools.map(([key, tool]) => `${tool}: ${models[key]}`).join(", ") + ". Saved for future Pi sessions.", "info");
+      } catch (err) {
+        ctx.ui.notify(`Project and region saved. ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
+    },
+  });
+
   pi.registerCommand("search-pricing", {
     description: "Show or set the Vertex Gemini Search pricing tier: flex or standard.",
     handler: async (args, ctx) => {
@@ -791,7 +899,7 @@ export default function (pi: ExtensionAPI) {
           details: {
             model: result.model,
             endpoint: result.endpoint,
-            region: VERTEX_REGION,
+            region,
             serviceTier: result.serviceTier,
             depth: "short",
             sourceCount: result.sourceCount,
@@ -833,7 +941,7 @@ export default function (pi: ExtensionAPI) {
           details: {
             model: result.model,
             endpoint: result.endpoint,
-            region: VERTEX_REGION,
+            region,
             serviceTier: result.serviceTier,
             depth: "fetch",
             url,
@@ -878,7 +986,7 @@ export default function (pi: ExtensionAPI) {
           details: {
             model: result.model,
             endpoint: result.endpoint,
-            region: VERTEX_REGION,
+            region,
             serviceTier: result.serviceTier,
             depth: "long",
             sourceCount: result.sourceCount,

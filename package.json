@@ -1,6 +1,6 @@
 {
   "name": "pi-web-search-research-llm-gcp",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "description": "Vertex AI Gemini grounded web search, research, and direct URL extraction tools for Pi, using Google Cloud Agent Platform credentials.",
   "type": "module",
   "keywords": [
