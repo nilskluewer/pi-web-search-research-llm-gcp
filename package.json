@@ -57,6 +57,8 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "pack:dry": "npm pack --dry-run"
+    "pack:dry": "npm pack --dry-run",
+    "smoke": "node scripts/smoke.mjs",
+    "prepublishOnly": "npm run smoke"
   }
 }
