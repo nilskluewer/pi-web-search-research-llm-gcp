@@ -1,5 +1,6 @@
 """End-to-end setup check against Pi's RPC extension UI (no model calls)."""
 
+from contextlib import contextmanager
 import json
 import os
 import select
@@ -27,12 +28,21 @@ class SetupSearchTest(unittest.TestCase):
             }
             config = Path(agent_dir) / "vertex-gemini-search.json"
 
+            @contextmanager
             def start():
-                return subprocess.Popen(
-                    ["pi", "--mode", "rpc", "--no-session", "-e", str(PACKAGE)],
+                proc = subprocess.Popen(
+                    ["pi", "--mode", "rpc", "--offline", "--no-session", "--no-extensions",
+                     "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
+                     *([] if live else ["-e", str(PACKAGE / "tests/fixtures/vertex_setup_mock.mjs")]),
+                     "-e", str(PACKAGE)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     env=env,
                 )
+                try:
+                    yield proc
+                finally:
+                    proc.terminate()
+                    proc.communicate(timeout=10)
 
             buffers = {}
 
@@ -65,6 +75,8 @@ class SetupSearchTest(unittest.TestCase):
                             self.assertIn(answer, event["options"])
                         send(proc, {"type": "extension_ui_response", "id": event["id"],
                                     **({"cancelled": True} if answer is None else {"value": answer})})
+                    if event.get("method") == "notify" and event.get("message", "").startswith("Project and region saved."):
+                        self.fail(event["message"])
                     if event.get("type") == "response" and event.get("id") == "setup":
                         self.assertTrue(event["success"], event)
                         return prompts
@@ -73,11 +85,19 @@ class SetupSearchTest(unittest.TestCase):
                 send(proc, {"id": "commands", "type": "get_commands"})
                 commands = receive(proc)
                 self.assertIn("setup-search", [c["name"] for c in commands["data"]["commands"]])
-                prompts = setup(proc, iter([project, region, model, big, "Keep"]))
-                self.assertEqual(len(prompts), 5 if live else 2)
-                expected = {"projectId": project, "region": region}
-                if live:
-                    expected["models"] = {"short": model, "long": big}
+                prompts = setup(proc, iter([project, region, model, "low", big, "Keep", "Keep", "minimal"]))
+                self.assertEqual(len(prompts), 8)
+                self.assertEqual(prompts[2:], [
+                    "Model for web_search", "Thinking level for web_search (model support varies)",
+                    "Model for web_research", "Thinking level for web_research (model support varies)",
+                    "Model for web_fetch", "Thinking level for web_fetch (model support varies)",
+                ])
+                expected = {"projectId": project, "region": region,
+                            "models": {"short": model, "long": big},
+                            "thinking": {"short": "low", "long": "medium", "fetch": "minimal"}}
+                self.assertEqual(json.loads(config.read_text()), expected)
+                # Cancel at the final thinking selector after other new choices.
+                setup(proc, iter(["", "", big, "high", "Keep", "low", "Keep", None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
                 setup(proc, iter(["another-project", None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
@@ -85,10 +105,10 @@ class SetupSearchTest(unittest.TestCase):
                 self.assertEqual(json.loads(config.read_text()), expected)
 
             with start() as proc:
-                prompts = setup(proc, iter(["", "", "Keep", "Keep", big]))
-                self.assertEqual(len(prompts), 5 if live else 2)
-                if live:
-                    expected["models"] = {"short": model, "long": big, "fetch": big}
+                prompts = setup(proc, iter(["", "", "Keep", "Keep", "Keep", "Keep", model, "default"]))
+                self.assertEqual(len(prompts), 8)
+                expected["models"]["fetch"] = model
+                expected["thinking"]["fetch"] = "default"
                 self.assertEqual(json.loads(config.read_text()), expected)
 
 

@@ -8,7 +8,7 @@ This uses Google Cloud credentials, **not** a Gemini API key.
 
 1. Install: `pi install npm:pi-web-search-research-llm-gcp`
 2. Authenticate: `gcloud auth login`
-3. In Pi: **`/setup-search`** → project ID → region → model for `web_search` → model for `web_research` → model for `web_fetch`. Saved across sessions; no restart needed. Enable Vertex AI in the project.
+3. In Pi: **`/setup-search`** → project ID → region → model and thinking level for `web_search` → model and thinking level for `web_research` → model and thinking level for `web_fetch`. Saved across sessions; no restart needed. Enable Vertex AI in the project.
 
 ## Commands
 
@@ -16,9 +16,11 @@ Enter these slash commands in Pi, not in your shell:
 
 | Command | Action | Saved across sessions? |
 | --- | --- | --- |
-| `/setup-search` | Set the Google Cloud project, region, and a separate model for each tool. Requires interactive Pi. | Yes |
+| `/setup-search` | Set the Google Cloud project, region, and a separate model and thinking level for each tool. Requires interactive Pi. | Yes |
 | `/search-pricing` | Show the pricing preference and whether Flex is unavailable for this session. | No |
 | `/search-pricing status` | Same as `/search-pricing`. | No |
+| `/search-thinking` or `/search-thinking status` | Show the thinking level for all three tools. | — |
+| `/search-thinking <tool> <level>` | Set thinking for `web_search`, `web_research`, or `web_fetch`. | Yes |
 | `/search-pricing flex` | Prefer Flex, with standard-tier fallback. Clear the session's previous Flex-unavailable state. | No |
 | `/search-pricing standard` | Use standard pricing without trying Flex. | No |
 
@@ -29,12 +31,15 @@ Enter these slash commands in Pi, not in your shell:
 1. Google Cloud project ID.
 2. Vertex AI region (default: `eu`).
 3. Model for `web_search`.
-4. Model for `web_research`.
-5. Model for `web_fetch`.
+4. Thinking level for `web_search`.
+5. Model for `web_research`.
+6. Thinking level for `web_research`.
+7. Model for `web_fetch`.
+8. Thinking level for `web_fetch`.
 
-Leave the project or region blank to keep its current value. Select `Keep …` to leave a tool's model unchanged. The command lists Gemini text models and checks access when you select a different model.
+Leave the project or region blank to keep its current value. Select `Keep …` to leave a tool's model or thinking level unchanged. The thinking selector appears even when you keep the current model. Levels are `minimal`, `low`, `medium`, `high`, and `default` (let the model decide). Supported levels depend on the selected model. The command lists Gemini text models and checks access when you select a different model.
 
-Project and region are saved after both inputs are accepted. Model changes are saved only after all three model choices are complete. If you cancel model selection or a model check fails, the project and region remain saved, but model changes from that run are not saved. Changes take effect without a restart.
+Project and region are saved after both inputs are accepted. Model and thinking changes are saved together only after all six tool choices are complete. If you cancel a selection or a model check fails, the project and region remain saved, but model and thinking changes from that run are not saved. Changes take effect without a restart.
 
 ## Tools
 
@@ -50,7 +55,7 @@ The search and research tools:
 
 - Ground answers with Google Search.
 - Can read specific URLs passed in the query via Gemini `url_context`.
-- Use high thinking for the configured Gemini 3.5 Flash-Lite and Gemini 3.7 Flash models.
+- Use a separate, adjustable thinking level for each tool (MEDIUM by default for search and research; LOW for fetch).
 - Resolve Gemini `vertexaisearch.cloud.google.com` redirect links to clean destination URLs.
 - Render source URLs as OSC-8 terminal hyperlinks in the Pi TUI when supported by your terminal.
 - Prefix results with a compact, brutalist high-contrast Vertex AI provenance/cost summary in Pi TUI, including the actual `flex pricing` or `standard pricing` tier used for that call.
@@ -81,11 +86,36 @@ For environment-only setup, set these variables before starting Pi:
 | --- | --- | --- |
 | `VERTEX_PROJECT_ID` | Google Cloud project with Vertex AI enabled. | Required unless saved by setup |
 | `VERTEX_REGION` | Vertex AI location. | `eu` |
-| `GEMINI_MODEL_SHORT` | Model for `web_search`. | `gemini-3.5-flash-lite` |
-| `GEMINI_MODEL_LONG` | Model for `web_research`. | `gemini-3.7-flash` |
-| `GEMINI_MODEL_FETCH` | Model for `web_fetch`. | `gemini-3.1-flash-lite` |
+| `GEMINI_MODEL_SHORT` | Model for `web_search`. | `gemini-3.8-flash` |
+| `GEMINI_MODEL_LONG` | Model for `web_research`. | `gemini-4-argon` |
+| `GEMINI_MODEL_FETCH` | Model for `web_fetch`. | `gemini-3.5-flash-lite` |
 | `VERTEX_ACCESS_TOKEN` | Explicit access token; overrides gcloud authentication. | Unset |
 | `VERTEX_IMPERSONATE_SERVICE_ACCOUNT` | Service account email for gcloud token impersonation. | Unset |
+
+### Thinking levels
+
+Use `/setup-search` to choose a model and thinking level independently for all three tools. You can also use these shortcuts:
+
+```text
+/search-thinking web_search medium
+/search-thinking web_research medium
+/search-thinking web_fetch low
+/search-thinking status
+```
+
+Accepted levels: `minimal`, `low`, `medium`, `high`, and `default`. `default` omits `thinkingConfig` from the Vertex request and lets the model choose; it does **not** disable thinking.
+
+Defaults in version 0.4.0:
+
+| Tool | Model | Thinking |
+| --- | --- | --- |
+| `web_search` | `gemini-3.8-flash` | `medium` |
+| `web_research` | `gemini-4-argon` | `medium` |
+| `web_fetch` | `gemini-3.5-flash-lite` | `low` |
+
+Saved settings take precedence; upgrading does not overwrite your model or thinking choices. Settings are saved in `vertex-gemini-search.json` under `thinking.short`, `thinking.long`, and `thinking.fetch`. Changes apply to the next tool call without a restart and remain saved across sessions. Each tool result includes its configured `thinkingLevel` in the result details.
+
+Supported levels depend on the selected model. Vertex rejects unsupported combinations; use `default` to omit the override. Lower thinking can reduce latency, but does not limit the time spent on web searches or page retrieval.
 
 ### Authentication
 
@@ -131,7 +161,7 @@ Defaults:
 - `USD_TO_EUR=0.93`
 - `VERTEX_FLEX_TOKEN_DISCOUNT=0.5`
 
-The estimate uses response token counts from Vertex AI and approximate list token rates. Gemini 3.7 Flash research calls use the introductory rate of $0.75 per 1M input tokens and $3.75 per 1M output tokens through December 31, 2026. Regional endpoint pricing may differ. URL Context results report token costs, but the estimate does not add a Google Search grounding charge because `web_fetch` does not use Google Search.
+The estimate uses response token counts from Vertex AI and approximate list token rates. For Gemini 3.7 Flash, the estimate uses the introductory rate of $0.75 per 1M input tokens and $3.75 per 1M output tokens through December 31, 2026. Regional endpoint pricing may differ. URL Context results report token costs, but the estimate does not add a Google Search grounding charge because `web_fetch` does not use Google Search.
 Flex is preferred by default via the Vertex AI Flex PayGo headers.
 If the project or region does not support Flex, the extension falls back to the standard tier and reports `standard pricing` in that result.
 

@@ -28,7 +28,14 @@ import { Type } from "typebox";
 
 const CONFIG_FILE = join(getAgentDir(), "vertex-gemini-search.json");
 type ModelUse = "short" | "long" | "fetch";
-type SearchConfig = { projectId?: string; region?: string; models?: Partial<Record<ModelUse, string>> };
+const THINKING_LEVELS = ["default", "minimal", "low", "medium", "high"] as const;
+type ThinkingLevel = typeof THINKING_LEVELS[number];
+type SearchConfig = {
+  projectId?: string;
+  region?: string;
+  models?: Partial<Record<ModelUse, string>>;
+  thinking?: Partial<Record<ModelUse, ThinkingLevel>>;
+};
 let saved: SearchConfig = {};
 try {
   saved = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
@@ -38,12 +45,16 @@ try {
 let projectId = saved.projectId ?? process.env["VERTEX_PROJECT_ID"];
 let region = saved.region ?? process.env["VERTEX_REGION"] ?? "eu";
 let models: Record<ModelUse, string> = {
-  short: saved.models?.short ?? process.env["GEMINI_MODEL_SHORT"] ?? "gemini-3.5-flash-lite",
-  long: saved.models?.long ?? process.env["GEMINI_MODEL_LONG"] ?? "gemini-3.7-flash",
-  fetch: saved.models?.fetch ?? process.env["GEMINI_MODEL_FETCH"] ?? "gemini-3.1-flash-lite",
+  short: saved.models?.short ?? process.env["GEMINI_MODEL_SHORT"] ?? "gemini-3.8-flash",
+  long: saved.models?.long ?? process.env["GEMINI_MODEL_LONG"] ?? "gemini-4-argon",
+  fetch: saved.models?.fetch ?? process.env["GEMINI_MODEL_FETCH"] ?? "gemini-3.5-flash-lite",
 };
 const FETCH_PROMPT = "Extract all information from this webpage into Markdown.";
-const HIGH_THINKING_LEVEL = "HIGH" as const;
+let thinking: Record<ModelUse, ThinkingLevel> = {
+  short: saved.thinking?.short ?? "medium",
+  long: saved.thinking?.long ?? "medium",
+  fetch: saved.thinking?.fetch ?? "low",
+};
 const vertexHost = (location: string) =>
   location === "eu" || location === "us"
     ? `aiplatform.${location}.rep.googleapis.com`
@@ -401,7 +412,9 @@ async function runGemini(
   truncated: boolean;
   finishReason?: string;
   cost: CostEstimate;
+  thinkingLevel: ThinkingLevel;
 }> {
+  const thinkingLevel = thinking[detail];
   const runSignal = signal ?? new AbortController().signal;
   const accessToken = resolveAccessToken();
 
@@ -443,9 +456,9 @@ async function runGemini(
     generationConfig: {
       temperature: detail === "fetch" ? 0.2 : 0.4,
       maxOutputTokens: detail === "long" || detail === "fetch" ? 12000 : 2000,
-      ...(detail === "fetch"
+      ...(thinkingLevel === "default"
         ? {}
-        : { thinkingConfig: { thinkingLevel: HIGH_THINKING_LEVEL } }),
+        : { thinkingConfig: { thinkingLevel: thinkingLevel.toUpperCase() } }),
     },
   });
 
@@ -702,6 +715,7 @@ async function runGemini(
     truncated,
     finishReason,
     cost,
+    thinkingLevel,
   };
 }
 
@@ -787,7 +801,7 @@ function errorResult(message: string) {
 
 export default function (pi: ExtensionAPI) {
   pi.registerCommand("setup-search", {
-    description: "Set the Vertex project ID, region, and model for web search.",
+    description: "Set the Vertex project, region, model, and thinking level for each web tool.",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) {
         ctx.ui.notify("Run /setup-search in interactive Pi.", "error");
@@ -819,21 +833,77 @@ export default function (pi: ExtensionAPI) {
         if (!choices.length) throw new Error(`No Gemini text models found in ${nextRegion}.`);
         const tools: Array<[ModelUse, string]> = [["short", "web_search"], ["long", "web_research"], ["fetch", "web_fetch"]];
         const nextModels = { ...saved.models };
+        const nextThinking = { ...thinking };
         for (const [key, tool] of tools) {
           const keep = `Keep ${models[key]}`;
           const model = await ctx.ui.select(`Model for ${tool}`, [keep, ...choices.filter((c) => c !== models[key])]);
           if (!model) return;
-          if (model === keep) continue;
-          await checkModel(model, nextProject, nextRegion);
-          nextModels[key] = model;
+          if (model !== keep) {
+            await checkModel(model, nextProject, nextRegion);
+            nextModels[key] = model;
+          }
+          const keepThinking = `Keep ${thinking[key]}`;
+          const level = await ctx.ui.select(
+            `Thinking level for ${tool} (model support varies)`,
+            [keepThinking, ...THINKING_LEVELS.filter((value) => value !== thinking[key])],
+          );
+          if (!level) return;
+          if (level !== keepThinking) nextThinking[key] = level as ThinkingLevel;
         }
-        const updated = { ...saved, models: nextModels };
+        const updated = { ...saved, models: nextModels, thinking: nextThinking };
         writeFileSync(CONFIG_FILE, JSON.stringify(updated) + "\n", { mode: 0o600 });
         saved = updated;
         models = { ...models, ...nextModels };
-        ctx.ui.notify(tools.map(([key, tool]) => `${tool}: ${models[key]}`).join(", ") + ". Saved for future Pi sessions.", "info");
+        thinking = nextThinking;
+        ctx.ui.notify(
+          tools.map(([key, tool]) => `${tool}: ${models[key]} (thinking: ${thinking[key]})`).join(", ") +
+          ". Saved for future Pi sessions. Default thinking uses the model's own setting.",
+          "info",
+        );
       } catch (err) {
         ctx.ui.notify(`Project and region saved. ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
+    },
+  });
+
+  pi.registerCommand("search-thinking", {
+    description: "Show or save the thinking level for web_search, web_research, or web_fetch.",
+    handler: async (args, ctx) => {
+      const toolKeys: Record<string, ModelUse> = {
+        web_search: "short",
+        web_research: "long",
+        web_fetch: "fetch",
+      };
+      const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (parts.length === 0 || (parts.length === 1 && parts[0] === "status")) {
+        ctx.ui.notify(
+          Object.entries(toolKeys).map(([tool, key]) => `${tool}: ${thinking[key]}`).join(", "),
+          "info",
+        );
+        return;
+      }
+      const [tool, level] = parts;
+      const key = Object.hasOwn(toolKeys, tool) ? toolKeys[tool] : undefined;
+      if (parts.length !== 2 || !key || !THINKING_LEVELS.includes(level as ThinkingLevel)) {
+        ctx.ui.notify(
+          "Usage: /search-thinking [status | <web_search|web_research|web_fetch> <default|minimal|low|medium|high>]",
+          "error",
+        );
+        return;
+      }
+      const nextThinking = { ...saved.thinking, [key]: level as ThinkingLevel };
+      const nextConfig = { ...saved, thinking: nextThinking };
+      try {
+        writeFileSync(CONFIG_FILE, JSON.stringify(nextConfig) + "\n", { mode: 0o600 });
+        saved = nextConfig;
+        thinking = { ...thinking, [key]: level as ThinkingLevel };
+        ctx.ui.notify(
+          `${tool}: ${level}. Saved for future Pi sessions; effective on the next call. ` +
+          "Supported levels depend on the selected model; default uses the model's own setting.",
+          "info",
+        );
+      } catch (err) {
+        ctx.ui.notify(`Thinking setting not saved: ${err instanceof Error ? err.message : String(err)}`, "error");
       }
     },
   });
@@ -902,6 +972,7 @@ export default function (pi: ExtensionAPI) {
             region,
             serviceTier: result.serviceTier,
             depth: "short",
+            thinkingLevel: result.thinkingLevel,
             sourceCount: result.sourceCount,
             sources: result.sources,
             groundingQueries: result.groundingQueries,
@@ -944,6 +1015,7 @@ export default function (pi: ExtensionAPI) {
             region,
             serviceTier: result.serviceTier,
             depth: "fetch",
+            thinkingLevel: result.thinkingLevel,
             url,
             sourceCount: result.sourceCount,
             sources: result.sources,
@@ -989,6 +1061,7 @@ export default function (pi: ExtensionAPI) {
             region,
             serviceTier: result.serviceTier,
             depth: "long",
+            thinkingLevel: result.thinkingLevel,
             sourceCount: result.sourceCount,
             sources: result.sources,
             groundingQueries: result.groundingQueries,
