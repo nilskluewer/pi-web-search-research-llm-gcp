@@ -1,6 +1,6 @@
 # pi-web-search-research-llm-gcp
 
-Web search & research tools for the [Pi coding agent](https://pi.dev/), backed by **Vertex AI Gemini** with Google Search grounding and Google Cloud Agent Platform credentials.
+Web search, research, and direct URL fetching for the [Pi coding agent](https://pi.dev/). Gemini uses Google Search grounding on Google Cloud's [Gemini platform](https://docs.cloud.google.com/gemini/platform/name-changes), previously called Gemini Enterprise Agent Platform and Vertex AI.
 
 This uses Google Cloud credentials, **not** a Gemini API key.
 

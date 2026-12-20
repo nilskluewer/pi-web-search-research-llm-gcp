@@ -1,7 +1,7 @@
 {
   "name": "pi-web-search-research-llm-gcp",
-  "version": "0.4.2",
-  "description": "Vertex AI Gemini grounded web search, research, and direct URL extraction tools for Pi, using Google Cloud Agent Platform credentials.",
+  "version": "0.4.3",
+  "description": "Web search, research, and URL fetching for the Pi coding agent. Uses Gemini with Google Search grounding on Google Cloud's Gemini platform (formerly Gemini Enterprise Agent Platform and Vertex AI).",
   "type": "module",
   "keywords": [
     "pi-package",
@@ -20,7 +20,11 @@
     "url-context",
     "documentation",
     "grounding",
-    "google-search"
+    "google-search",
+    "gemini-platform",
+    "gemini-enterprise-agent-platform",
+    "grounded-search",
+    "url-fetch"
   ],
   "author": {
     "name": "Nils Klüwer",
