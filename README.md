@@ -1,13 +1,13 @@
-# pi-web-search-research
+# pi-web-search-research-llm-gcp
 
-[![npm version](https://img.shields.io/npm/v/pi-web-search-research?style=for-the-badge)](https://www.npmjs.com/package/pi-web-search-research)
+[![npm version](https://img.shields.io/npm/v/pi-web-search-research-llm-gcp?style=for-the-badge)](https://www.npmjs.com/package/pi-web-search-research-llm-gcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
 Web search, research, and direct URL fetching for the [Pi coding agent](https://pi.dev/). Choose the Gemini Developer API or Google Cloud Vertex AI. The two backends share the same tools but use separate credentials and settings. The extension never falls back from one backend to the other.
 
 ## Setup
 
-Install with `pi install npm:pi-web-search-research`, then run `/setup-search` in Pi.
+Install with `pi install npm:pi-web-search-research-llm-gcp`, then run `/setup-search` in Pi. Despite the historical name, the package supports both the Gemini Developer API and Vertex AI.
 
 **Gemini Developer API:** Create a key in [Google AI Studio](https://aistudio.google.com/api-keys). Set `GEMINI_API_KEY` before starting Pi, or use Pi's Gemini key entry (`gemini.key` in the agent directory's `auth.json`). The environment variable takes precedence. Select **Gemini Developer API** in setup. No `gcloud` needed.
 
@@ -159,14 +159,13 @@ The pricing preference applies to all three tools. Each Pi session starts with `
 
 ## Migrate from a previous package
 
-Remove whichever of the old packages you have installed, then install the unified package. Do not load old and new together: they register the same tools and commands.
+If you already use `pi-web-search-research-llm-gcp`, run `pi update --extensions` to upgrade in place. If you use `pi-gemini-search` or `@nilskluewer/pi-vertex-gemini-search`, remove the old package first so both extensions do not register the same tools and commands.
 
 ```bash
 # Run only the remove command(s) for packages you installed:
 pi remove npm:pi-gemini-search
-pi remove npm:pi-web-search-research-llm-gcp
 pi remove npm:@nilskluewer/pi-vertex-gemini-search
-pi install npm:pi-web-search-research
+pi install npm:pi-web-search-research-llm-gcp
 ```
 
 Run `/reload` in Pi, then `/search-backend` to confirm which backend is active. The unified package reuses both previous settings files. Run `/setup-search` if you want to change providers or models.
