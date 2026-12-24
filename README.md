@@ -1,5 +1,8 @@
 # pi-web-search-research-llm-gcp
 
+[![npm version](https://img.shields.io/npm/v/pi-web-search-research-llm-gcp?style=for-the-badge)](https://www.npmjs.com/package/pi-web-search-research-llm-gcp)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+
 Web search, research, and direct URL fetching for the [Pi coding agent](https://pi.dev/). Gemini uses Google Search grounding on Google Cloud's [Gemini platform](https://docs.cloud.google.com/gemini/platform/name-changes), previously called Gemini Enterprise Agent Platform and Vertex AI.
 
 This uses Google Cloud credentials, **not** a Gemini API key.
