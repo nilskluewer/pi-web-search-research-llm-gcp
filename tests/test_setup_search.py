@@ -75,7 +75,7 @@ class SetupSearchTest(unittest.TestCase):
                             self.assertIn(answer, event["options"])
                         send(proc, {"type": "extension_ui_response", "id": event["id"],
                                     **({"cancelled": True} if answer is None else {"value": answer})})
-                    if event.get("method") == "notify" and event.get("message", "").startswith("Project and region saved."):
+                    if event.get("method") == "notify" and event.get("message", "").startswith("Could not finish Vertex setup:"):
                         self.fail(event["message"])
                     if event.get("type") == "response" and event.get("id") == "setup":
                         self.assertTrue(event["success"], event)
@@ -85,9 +85,9 @@ class SetupSearchTest(unittest.TestCase):
                 send(proc, {"id": "commands", "type": "get_commands"})
                 commands = receive(proc)
                 self.assertIn("setup-search", [c["name"] for c in commands["data"]["commands"]])
-                prompts = setup(proc, iter([project, region, model, "low", big, "Keep", "Keep", "minimal"]))
-                self.assertEqual(len(prompts), 8)
-                self.assertEqual(prompts[2:], [
+                prompts = setup(proc, iter(["Google Cloud / Vertex AI", project, region, model, "low", big, "Keep", "Keep", "minimal"]))
+                self.assertEqual(len(prompts), 9)
+                self.assertEqual(prompts[3:], [
                     "Model for web_search", "Thinking level for web_search (model support varies)",
                     "Model for web_research", "Thinking level for web_research (model support varies)",
                     "Model for web_fetch", "Thinking level for web_fetch (model support varies)",
@@ -97,16 +97,16 @@ class SetupSearchTest(unittest.TestCase):
                             "thinking": {"short": "low", "long": "medium", "fetch": "minimal"}}
                 self.assertEqual(json.loads(config.read_text()), expected)
                 # Cancel at the final thinking selector after other new choices.
-                setup(proc, iter(["", "", big, "high", "Keep", "low", "Keep", None]))
+                setup(proc, iter(["Google Cloud / Vertex AI", "", "", big, "high", "Keep", "low", "Keep", None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
-                setup(proc, iter(["another-project", None]))
+                setup(proc, iter(["Google Cloud / Vertex AI", "another-project", None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
-                setup(proc, iter(["invalid/project"]))
+                setup(proc, iter(["Google Cloud / Vertex AI", "invalid/project"]))
                 self.assertEqual(json.loads(config.read_text()), expected)
 
             with start() as proc:
-                prompts = setup(proc, iter(["", "", "Keep", "Keep", "Keep", "Keep", model, "default"]))
-                self.assertEqual(len(prompts), 8)
+                prompts = setup(proc, iter(["Google Cloud / Vertex AI", "", "", "Keep", "Keep", "Keep", "Keep", model, "default"]))
+                self.assertEqual(len(prompts), 9)
                 expected["models"]["fetch"] = model
                 expected["thinking"]["fetch"] = "default"
                 self.assertEqual(json.loads(config.read_text()), expected)

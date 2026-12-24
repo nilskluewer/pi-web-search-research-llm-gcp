@@ -1,7 +1,7 @@
 {
-  "name": "pi-web-search-research-llm-gcp",
-  "version": "0.4.4",
-  "description": "Web search, research, and URL fetching for the Pi coding agent. Uses Gemini with Google Search grounding on Google Cloud's Gemini platform (formerly Gemini Enterprise Agent Platform and Vertex AI).",
+  "name": "pi-web-search-research",
+  "version": "0.5.0",
+  "description": "Grounded web search, research, and URL fetching for the Pi coding agent, via the Gemini Developer API or Google Cloud Vertex AI.",
   "type": "module",
   "keywords": [
     "pi-package",
@@ -13,6 +13,7 @@
     "agent-platform",
     "vertex-ai",
     "gemini",
+    "gemini-developer-api",
     "web-search",
     "search",
     "research",

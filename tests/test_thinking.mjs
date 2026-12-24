@@ -13,7 +13,8 @@ let moduleId = 0;
 
 async function load(directory) {
   const code = source
-    .replace('import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";', `const getAgentDir = () => ${JSON.stringify(directory)};`)
+    .replace(/^import \{ getAgentDir,.*\} from "@earendil-works\/pi-coding-agent";$/m, `const getAgentDir = () => ${JSON.stringify(directory)};`)
+    .replace('"./gemini-developer.ts"', JSON.stringify(new URL('../extensions/gemini-developer.ts', import.meta.url).href))
     .replace('import { Text } from "@earendil-works/pi-tui";', 'const Text = class {};')
     .replace('import { Type } from "typebox";', 'const Type = new Proxy({}, { get: () => () => ({}) });');
   const extension = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(code)).toString("base64")}#${moduleId++}`);
@@ -24,7 +25,7 @@ async function load(directory) {
   const context = { ui: { notify: (message, level) => notifications.push({ message, level }) } };
   return {
     notifications,
-    command: (args) => commands.get("search-thinking").handler(args, context),
+    command: (args, name = "search-thinking", ctx = context) => commands.get(name).handler(args, ctx),
     execute: (name) => tools.get(name).execute("test", name === "web_fetch" ? { url: "https://example.com/" } : { query: "test" }),
   };
 }
@@ -38,11 +39,14 @@ async function fixture(fn) {
   const previousToken = process.env.VERTEX_ACCESS_TOKEN;
   process.env.VERTEX_ACCESS_TOKEN = "test-token";
   const requests = [];
-  globalThis.fetch = async (_url, options) => {
+  const network = [];
+  globalThis.fetch = async (url, options) => {
+    network.push({url: String(url), options});
+    if (!options.body) return Response.json({models: []});
     requests.push(JSON.parse(options.body));
     return Response.json({ candidates: [{ content: { parts: [{ text: "Grounded answer" }] } }] });
   };
-  try { await fn({ directory, configPath, original, requests, app: await load(directory) }); }
+  try { await fn({ directory, configPath, original, requests, network, app: await load(directory) }); }
   finally {
     globalThis.fetch = previousFetch;
     if (previousToken === undefined) delete process.env.VERTEX_ACCESS_TOKEN;
@@ -122,6 +126,101 @@ test("status and invalid arguments do not change saved or active settings", asyn
       assert.equal(readFileSync(configPath, "utf8"), before);
     }
     assert.equal((await app.execute("web_search")).details.thinkingLevel, "medium");
+  });
+});
+
+test("unified search keeps backend credentials, requests, and settings isolated", async () => {
+  await fixture(async ({ directory, configPath, original, network, requests }) => {
+    const developerPath = join(directory, "gemini-search.json");
+    writeFileSync(developerPath, JSON.stringify({web_search: {model: "gemini-3.1-flash-lite", thinking: "low"}}));
+    const previousKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    writeFileSync(join(directory, "auth.json"), JSON.stringify({gemini: {key: "developer-key"}}));
+    try {
+      const app = await load(directory);
+      assert.match((await app.execute("web_search")).content[0].text, /Choose a Gemini backend/);
+      assert.equal(network.length, 0);
+      await app.command("developer", "search-backend");
+      await app.command("flex", "search-pricing");
+      assert.match(app.notifications.at(-1).message, /Standard only/);
+      const result = await app.execute("web_search");
+      assert.equal(result.details.backend, "developer");
+      assert.equal(result.details.model, "gemini-3.1-flash-lite");
+      assert.equal(result.details.thinkingLevel, "low");
+      assert.equal(result.details.cost, undefined);
+      assert.match(network.at(-1).url, /^https:\/\/generativelanguage.googleapis.com\//);
+      assert.deepEqual(network.at(-1).options.headers, {
+        "Content-Type": "application/json", "X-Goog-Api-Key": "developer-key",
+      });
+      assert.equal(requests.at(-1).serviceTier, undefined);
+      assert.equal(requests.at(-1).labels, undefined);
+      await app.command("web_search gemini-2.5-flash", "search-model");
+      const developerTool = await (await load(directory)).execute("web_search");
+      assert.equal(developerTool.details.model, "gemini-2.5-flash");
+      assert.equal(requests.at(-1).generationConfig.thinkingConfig, undefined);
+      const page = await app.execute("web_fetch");
+      assert.equal(page.details.backend, "developer");
+      assert.deepEqual(requests.at(-1).tools, [{url_context: {}}]);
+      assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
+      await app.command("vertex", "search-backend");
+      const vertex = await (await load(directory)).execute("web_search");
+      assert.equal(vertex.details.backend, "vertex");
+      assert.match(network.at(-1).url, /aiplatform\.eu\.rep\.googleapis\.com/);
+      assert.equal(network.at(-1).options.headers.Authorization, "Bearer test-token");
+      assert.equal(network.at(-1).options.headers["X-Goog-Api-Key"], undefined);
+      assert.equal(JSON.parse(readFileSync(developerPath, "utf8")).web_search.model, "gemini-2.5-flash");
+    } finally {
+      if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = previousKey;
+    }
+  });
+});
+
+test("Developer setup displays a paginated catalog, keeps manual entry, and writes nothing when cancelled", async () => {
+  await fixture(async ({ directory, app }) => {
+    const previousKey = process.env.GEMINI_API_KEY;
+    const originalFetch = globalThis.fetch;
+    process.env.GEMINI_API_KEY = "developer-key";
+    const calls = [];
+    const developerPath = join(directory, "gemini-search.json");
+    const selectionPath = join(directory, "web-search-research.json");
+    globalThis.fetch = async (url, options) => {
+      calls.push(url.searchParams.get("pageToken"));
+      assert.deepEqual(options.headers, { "X-Goog-Api-Key": "developer-key" });
+      const model = (id, method = "generateContent") => ({ name: `models/${id}`, supportedGenerationMethods: [method] });
+      if (url.searchParams.has("pageToken")) {
+        return Response.json({models: [model("gemini-2.5-flash"), model("gemini-image-generation")]});
+      }
+      return Response.json({models: [model("gemini-2.5-flash"), model("gemini-2.5-flash-lite"), model("gemini-embedding", "embedContent")], nextPageToken: "second"});
+    };
+    try {
+      const label = "Gemini Developer API (API key)";
+      const prompts = [];
+      let choices = [label, "gemini-2.5-flash", "Keep default", undefined];
+      const ctx = {hasUI: true, ui: {
+        select: async (title, items) => {
+          prompts.push({ title, items });
+          const choice = choices.shift();
+          if (choice !== undefined) assert.ok(items.includes(choice));
+          return choice;
+        },
+        input: async () => { throw new Error("catalog selection should not prompt for text"); },
+        notify: (message, level) => { assert.notEqual(level, "error", message); },
+      }};
+      await app.command("", "setup-search", ctx);
+      assert.deepEqual(calls, [null, "second"]);
+      assert.deepEqual(prompts[1].items, ["Keep gemini-2.5-flash-lite", "gemini-2.5-flash", "Enter a model ID manually…"]);
+      assert.throws(() => readFileSync(developerPath), {code: "ENOENT"});
+      assert.throws(() => readFileSync(selectionPath), {code: "ENOENT"});
+      choices = [label, "gemini-2.5-flash", "Keep default", "Keep gemini-2.5-flash", "Keep default", "Keep gemini-2.5-flash-lite", "Keep default"];
+      await app.command("", "setup-search", ctx);
+      assert.equal(JSON.parse(readFileSync(developerPath, "utf8")).web_search.model, "gemini-2.5-flash");
+      assert.deepEqual(JSON.parse(readFileSync(selectionPath, "utf8")), { backend: "developer" });
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = previousKey;
+    }
   });
 });
 

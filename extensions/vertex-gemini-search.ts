@@ -1,12 +1,12 @@
 /**
- * Vertex Gemini Search extension
+ * Gemini web search, research, and fetching for Pi
  *
  * Registers three tools the model can call autonomously for live/fresh info:
  *   - web_search   : quick verification / fact check (short answer)
  *   - web_research : complex topics (longer, more detailed answer)
  *   - web_fetch    : direct webpage extraction through Gemini URL Context
  *
- * Search and research use Vertex AI Gemini with Google Search grounding.
+ * Search and research use the selected Gemini backend with Google Search grounding.
  * Webpage extraction uses Gemini URL Context. Retrieved context stays inside
  * the tool result, keeping the main conversation lean.
  *
@@ -14,20 +14,31 @@
  * links. They are resolved to their pure destination URLs (via the 302
  * `location` header, no body download) so only clean links enter your context.
  *
- * Authentication uses Application Default Credentials via `gcloud auth print-access-token`.
- * Configure project and region with /setup-search (or environment variables).
+ * /setup-search configures the Developer API (API key) or Vertex AI (Cloud credentials).
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { developerEndpoint, listDeveloperModels, resolveDeveloperKey } from "./gemini-developer.ts";
 
-const CONFIG_FILE = join(getAgentDir(), "vertex-gemini-search.json");
-type ModelUse = "short" | "long" | "fetch";
+const AGENT_DIR = getAgentDir();
+const CONFIG_FILE = join(AGENT_DIR, "vertex-gemini-search.json");
+const DEVELOPER_CONFIG_FILE = join(AGENT_DIR, "gemini-search.json");
+const BACKEND_FILE = join(AGENT_DIR, "web-search-research.json");
+type Backend = "developer" | "vertex";
+const BACKEND_LABELS: Record<Backend, string> = {
+  developer: "Gemini Developer API (API key)",
+  vertex: "Google Cloud / Vertex AI",
+};
+const TOOL_KEYS = { web_search: "short", web_research: "long", web_fetch: "fetch" } as const;
+type ToolName = keyof typeof TOOL_KEYS;
+type ModelUse = (typeof TOOL_KEYS)[ToolName];
 const THINKING_LEVELS = ["default", "minimal", "low", "medium", "high"] as const;
 type ThinkingLevel = typeof THINKING_LEVELS[number];
 type SearchConfig = {
@@ -36,19 +47,65 @@ type SearchConfig = {
   models?: Partial<Record<ModelUse, string>>;
   thinking?: Partial<Record<ModelUse, ThinkingLevel>>;
 };
-let saved: SearchConfig = {};
-try {
-  saved = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
-} catch (err) {
-  if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+type ToolSettings = { model: string; thinking: ThinkingLevel };
+type DeveloperConfig = Partial<Record<ToolName, Partial<ToolSettings>>>;
+
+function readConfig<T>(path: string): T | undefined {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) ?? undefined;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
+function writeConfig(path: string, value: unknown): void {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+let developer = readConfig<DeveloperConfig>(DEVELOPER_CONFIG_FILE);
+const developerDefaults: Record<ToolName, ToolSettings> = {
+  web_search: { model: "gemini-2.5-flash-lite", thinking: "default" },
+  web_research: { model: "gemini-2.5-flash", thinking: "default" },
+  web_fetch: { model: "gemini-2.5-flash-lite", thinking: "default" },
+};
+const legacyVertex = readConfig<SearchConfig>(CONFIG_FILE);
+let saved: SearchConfig = legacyVertex ?? {};
+const configuredBackend = readConfig<{ backend?: Backend }>(BACKEND_FILE)?.backend;
+const hasVertex = Boolean(legacyVertex?.projectId ?? process.env.VERTEX_PROJECT_ID);
+let activeBackend: Backend | undefined = configuredBackend === "developer" || configuredBackend === "vertex"
+  ? configuredBackend
+  : hasVertex && !developer ? "vertex" : developer && !hasVertex ? "developer" : undefined;
+
+function toolSettings(backend: Backend, tool: ToolName): ToolSettings {
+  const key = TOOL_KEYS[tool];
+  return backend === "vertex"
+    ? { model: models[key], thinking: thinking[key] }
+    : { ...developerDefaults[tool], ...developer?.[tool] };
+}
+
+function selectBackend(backend: Backend): void {
+  writeConfig(BACKEND_FILE, { backend });
+  activeBackend = backend;
+}
+
+function requireBackend(): Backend {
+  if (!activeBackend) throw new Error("Choose a Gemini backend with /setup-search or /search-backend.");
+  return activeBackend;
 }
 let projectId = saved.projectId ?? process.env["VERTEX_PROJECT_ID"];
 let region = saved.region ?? process.env["VERTEX_REGION"] ?? "eu";
-let models: Record<ModelUse, string> = {
-  short: saved.models?.short ?? process.env["GEMINI_MODEL_SHORT"] ?? "gemini-3.8-flash",
-  long: saved.models?.long ?? process.env["GEMINI_MODEL_LONG"] ?? "gemini-4-argon",
-  fetch: saved.models?.fetch ?? process.env["GEMINI_MODEL_FETCH"] ?? "gemini-3.5-flash-lite",
+const vertexDefaults: Record<ModelUse, string> = {
+  short: process.env["GEMINI_MODEL_SHORT"] ?? "gemini-3.8-flash",
+  long: process.env["GEMINI_MODEL_LONG"] ?? "gemini-4-argon",
+  fetch: process.env["GEMINI_MODEL_FETCH"] ?? "gemini-3.5-flash-lite",
 };
+let models = { ...vertexDefaults, ...saved.models };
 const FETCH_PROMPT = "Extract all information from this webpage into Markdown.";
 let thinking: Record<ModelUse, ThinkingLevel> = {
   short: saved.thinking?.short ?? "medium",
@@ -65,7 +122,7 @@ const modelPath = (model: string, location = region, project = projectId) => {
   if (!project) throw new Error("Vertex project ID is missing. Run /setup-search in Pi.");
   return `https://${vertexHost(location)}/v1/projects/${project}/locations/${location}/publishers/google/models/${model}`;
 };
-const GEMINI_ENDPOINT = (model: string) => `${modelPath(model)}:generateContent`;
+const vertexEndpoint = (model: string) => `${modelPath(model)}:generateContent`;
 
 async function availableModels(project: string, location: string): Promise<string[]> {
   const headers = { Authorization: `Bearer ${resolveAccessToken()}`, "X-Goog-User-Project": project };
@@ -322,7 +379,7 @@ function estimateCost(params: {
 function summaryLine(params: {
   model: string;
   region: string;
-  cost: CostEstimate;
+  cost?: CostEstimate;
   sourceCount: number;
   serviceTier: "flex" | "standard";
   kind: "Search" | "Fetch";
@@ -332,7 +389,7 @@ function summaryLine(params: {
   return (
     `◆ Gemini ${params.kind} [` +
     `${params.model}, ${params.region}, ` +
-    `${params.cost.pricingKnown ? `${money(params.cost.totalEur, "EUR")}/${money(params.cost.totalUsd, "USD")}` : "token pricing unknown"}, ` +
+    `${params.cost?.pricingKnown ? `${money(params.cost.totalEur, "EUR")}/${money(params.cost.totalUsd, "USD")}` : "cost unknown"}, ` +
     `${sourceLabel}, ${pricingLabel}` +
     `]`
   );
@@ -404,6 +461,8 @@ async function runGemini(
   text: string;
   model: string;
   endpoint: string;
+  backend: Backend;
+  region?: string;
   serviceTier: "flex" | "standard";
   sources: SourceLink[];
   sourceCount: number;
@@ -411,12 +470,24 @@ async function runGemini(
   urlContextStatuses: UrlContextStatus[];
   truncated: boolean;
   finishReason?: string;
-  cost: CostEstimate;
+  cost?: CostEstimate;
+  usage?: GeminiResponse["usageMetadata"];
   thinkingLevel: ThinkingLevel;
 }> {
-  const thinkingLevel = thinking[detail];
+  const backend = requireBackend();
+  const tool = detail === "short" ? "web_search" : detail === "long" ? "web_research" : "web_fetch";
+  const { model, thinking: thinkingLevel } = toolSettings(backend, tool);
+  const currentRegion = backend === "vertex" ? region : undefined;
+  const endpoint = backend === "vertex" ? vertexEndpoint(model) : developerEndpoint(model);
+  const authHeaders: Record<string, string> = backend === "vertex"
+    ? { Authorization: `Bearer ${resolveAccessToken()}` }
+    : { "X-Goog-Api-Key": resolveDeveloperKey(AGENT_DIR) };
+  const preferFlex = backend === "vertex" && pricingPreference === "flex" && !flexUnavailableForSession;
+  const providerName = backend === "vertex" ? "Vertex AI" : "Developer API";
+  if (thinkingLevel !== "default" && /^gemini-2\.5(?:-|$)/.test(model)) {
+    throw new Error(`${model} does not accept a thinking level. Run /search-thinking ${tool} default.`);
+  }
   const runSignal = signal ?? new AbortController().signal;
-  const accessToken = resolveAccessToken();
 
   if (detail === "fetch" && !url) {
     throw new Error("A URL is required for web_fetch.");
@@ -429,7 +500,6 @@ async function runGemini(
         ? `${SYSTEM_INSTRUCTION}\nThis is a COMPLEX research query. Provide a thorough, well-structured answer covering the key facets of the topic. Organize with short sections or bullet points where helpful. Aim for completeness over brevity. For technical and documentation topics, include the most useful code snippets and exact implementation details rather than only summarizing them.`
         : `${SYSTEM_INSTRUCTION}\nThis is a QUICK verification query. Answer as concisely as possible — ideally one to three sentences. Include a short exact code or configuration snippet only when it is essential to verify the answer.`;
 
-  const model = models[detail === "long" ? "long" : detail === "fetch" ? "fetch" : "short"];
   const flexTimeout =
     detail === "long" ? 160_000 : detail === "fetch" ? 120_000 : 60_000;
   const standardTimeout =
@@ -447,12 +517,12 @@ async function runGemini(
     system_instruction: { parts: [{ text: instruction }] },
     contents: [{ role: "user", parts: [{ text: userText }] }],
     tools,
-    labels: {
+    ...(backend === "vertex" ? { labels: {
       app: "pi-web-search-research-llm-gcp",
       module: "vertex-ai",
       tier: serviceTier,
       operation: detail,
-    },
+    } } : {}),
     generationConfig: {
       temperature: detail === "fetch" ? 0.2 : 0.4,
       maxOutputTokens: detail === "long" || detail === "fetch" ? 12000 : 2000,
@@ -474,13 +544,13 @@ async function runGemini(
         : timeoutSignal;
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${accessToken}`,
+      ...authHeaders,
     };
-    if (serviceTier === "flex") {
+    if (backend === "vertex" && serviceTier === "flex") {
       headers["X-Vertex-AI-LLM-Shared-Request-Type"] = "flex";
       headers["X-Vertex-AI-LLM-Request-Type"] = "shared";
     }
-    return fetch(GEMINI_ENDPOINT(model), {
+    return fetch(endpoint, {
       method: "POST",
       headers,
       body: JSON.stringify(buildBody(serviceTier)),
@@ -571,11 +641,8 @@ async function runGemini(
   // 2) On timeout / network error OR a retryable status that exhausted retries,
   //    fall back to the standard tier (longer timeout) and retry there too.
   let response: Response;
-  let usedServiceTier: "flex" | "standard" =
-    pricingPreference === "standard" || flexUnavailableForSession
-      ? "standard"
-      : "flex";
-  if (pricingPreference === "standard" || flexUnavailableForSession) {
+  let usedServiceTier: "flex" | "standard" = preferFlex ? "flex" : "standard";
+  if (!preferFlex) {
     response = await fetchWithRetry("standard", standardTimeout);
   } else {
     try {
@@ -590,7 +657,7 @@ async function runGemini(
 
   // Flex can still return a retryable error after exhausting its retries
   // (common — the Flex tier sheds load aggressively). Give standard a turn.
-  if (!response.ok && RETRYABLE_STATUS.has(response.status)) {
+  if (!response.ok && usedServiceTier === "flex" && RETRYABLE_STATUS.has(response.status)) {
     response = await fetchWithRetry("standard", standardTimeout);
     usedServiceTier = "standard";
   }
@@ -605,13 +672,13 @@ async function runGemini(
 
   if (!response.ok) {
     const errText = await response.text();
-    throw new Error(`Vertex AI Gemini API error (${response.status}): ${errText}`);
+    throw new Error(`${providerName} Gemini API error (${response.status}): ${errText}`);
   }
 
   const data = (await response.json()) as GeminiResponse;
 
   if (data.error) {
-    throw new Error(`Vertex AI Gemini API error: ${data.error.message ?? "unknown"}`);
+    throw new Error(`${providerName} Gemini API error: ${data.error.message ?? "unknown"}`);
   }
 
   const candidate = data.candidates?.[0];
@@ -677,16 +744,16 @@ async function runGemini(
     detail === "fetch"
       ? 0
       : Math.max(groundingQueries.length, sources.length > 0 ? 1 : 0);
-  const cost = estimateCost({
+  const cost = backend === "vertex" ? estimateCost({
     model,
     serviceTier: usedServiceTier,
     usage: data.usageMetadata,
     searchQueries,
     groundingMode: detail === "fetch" ? "url_context" : "google_search",
-  });
+  }) : undefined;
   const provenance = summaryLine({
     model,
-    region,
+    region: currentRegion ? `Vertex AI ${currentRegion}` : "Developer API",
     cost,
     sourceCount: sources.length,
     serviceTier: usedServiceTier,
@@ -706,7 +773,9 @@ async function runGemini(
   return {
     text,
     model,
-    endpoint: GEMINI_ENDPOINT(model),
+    endpoint,
+    backend,
+    region: currentRegion,
     serviceTier: usedServiceTier,
     sources,
     sourceCount: sources.length,
@@ -715,6 +784,7 @@ async function runGemini(
     truncated,
     finishReason,
     cost,
+    usage: data.usageMetadata,
     thinkingLevel,
   };
 }
@@ -799,14 +869,111 @@ function errorResult(message: string) {
   };
 }
 
+function isModelId(value: string): boolean {
+  return /^gemini-[a-z0-9][a-z0-9.-]*$/.test(value);
+}
+
+function isThinkingLevel(value: string): value is ThinkingLevel {
+  return THINKING_LEVELS.some((level) => level === value);
+}
+
+function saveToolSettings(
+  backend: Backend,
+  updates: Partial<Record<ToolName, Partial<ToolSettings>>>,
+  vertexConfig = saved,
+): void {
+  if (backend === "developer") {
+    const next = { ...developer };
+    for (const [tool, update] of Object.entries(updates) as [ToolName, Partial<ToolSettings>][]) {
+      next[tool] = { ...next[tool], ...update };
+    }
+    writeConfig(DEVELOPER_CONFIG_FILE, next);
+    developer = next;
+    return;
+  }
+  const next = { ...vertexConfig, models: { ...vertexConfig.models }, thinking: { ...vertexConfig.thinking } };
+  for (const [tool, update] of Object.entries(updates) as [ToolName, Partial<ToolSettings>][]) {
+    const key = TOOL_KEYS[tool];
+    if (update.model !== undefined) next.models[key] = update.model;
+    if (update.thinking !== undefined) next.thinking[key] = update.thinking;
+  }
+  const persisted = {
+    ...next,
+    models: Object.keys(next.models).length ? next.models : vertexConfig.models,
+    thinking: Object.keys(next.thinking).length ? next.thinking : vertexConfig.thinking,
+  };
+  writeConfig(CONFIG_FILE, persisted);
+  saved = persisted;
+  models = { ...models, ...next.models };
+  thinking = { ...thinking, ...next.thinking };
+}
+
+async function chooseModels(
+  ctx: ExtensionCommandContext,
+  backend: Backend,
+  choices: string[],
+  validate?: (model: string) => Promise<void>,
+): Promise<Partial<Record<ToolName, Partial<ToolSettings>>> | undefined> {
+  const updates: Partial<Record<ToolName, Partial<ToolSettings>>> = {};
+  for (const tool of Object.keys(TOOL_KEYS) as ToolName[]) {
+    const current = toolSettings(backend, tool);
+    const keep = `Keep ${current.model}`;
+    const manual = "Enter a model ID manually…";
+    const title = backend === "developer" ? `Model for ${tool} (catalog does not show Free Tier eligibility)` : `Model for ${tool}`;
+    const selected = await ctx.ui.select(title, [keep, ...choices.filter((choice) => choice !== current.model), manual]);
+    if (selected === undefined) return;
+    let model = selected === keep ? current.model : selected;
+    if (selected === manual) {
+      const input = await ctx.ui.input(`Model ID for ${tool}`, "gemini-…");
+      if (input === undefined) return;
+      model = input.trim();
+    }
+    if (model !== current.model) {
+      if (!isModelId(model)) throw new Error("Use a bare Gemini model ID (gemini-…).");
+      await validate?.(model);
+    }
+    const levels = /^gemini-2\.5(?:-|$)/.test(model) ? ["default"] : THINKING_LEVELS;
+    const keepThinking = `Keep ${current.thinking}`;
+    const level = await ctx.ui.select(`Thinking level for ${tool} (model support varies)`, levels.includes(current.thinking)
+      ? [keepThinking, ...levels.filter((value) => value !== current.thinking)]
+      : [...levels]);
+    if (level === undefined) return;
+    const nextThinking = level === keepThinking ? current.thinking : level;
+    if (!isThinkingLevel(nextThinking)) return;
+    updates[tool] = { ...(model === current.model ? {} : { model }), thinking: nextThinking };
+  }
+  return updates;
+}
+
 export default function (pi: ExtensionAPI) {
   pi.registerCommand("setup-search", {
-    description: "Set the Vertex project, region, model, and thinking level for each web tool.",
+    description: "Choose a Gemini backend, models, and thinking levels for the web tools.",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) {
         ctx.ui.notify("Run /setup-search in interactive Pi.", "error");
         return;
       }
+      const backendOptions = activeBackend === "vertex" ? [BACKEND_LABELS.vertex, BACKEND_LABELS.developer] : [BACKEND_LABELS.developer, BACKEND_LABELS.vertex];
+      const backendChoice = await ctx.ui.select("Gemini search backend", backendOptions);
+      if (backendChoice === BACKEND_LABELS.developer) {
+        try {
+          let choices: string[] = [];
+          try {
+            choices = await listDeveloperModels(AGENT_DIR);
+          } catch (err) {
+            ctx.ui.notify(`Couldn't list Developer API models: ${err instanceof Error ? err.message : String(err)}. You can still enter an ID manually.`, "warning");
+          }
+          const updates = await chooseModels(ctx, "developer", choices);
+          if (!updates) return;
+          saveToolSettings("developer", updates);
+          selectBackend("developer");
+          ctx.ui.notify("Gemini Developer API selected. Requests use Standard only. Check AI Studio for billing and Free Tier eligibility.", "info");
+        } catch (err) {
+          ctx.ui.notify(`Developer API settings not applied: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+        return;
+      }
+      if (backendChoice !== BACKEND_LABELS.vertex) return;
       const inputProject = await ctx.ui.input("Vertex project ID (blank keeps current)", projectId ?? "project-id");
       if (inputProject === undefined) return;
       const nextProject = inputProject.trim() || projectId;
@@ -822,96 +989,91 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const nextConfig = { ...saved, projectId: nextProject, region: nextRegion };
-      writeFileSync(CONFIG_FILE, JSON.stringify(nextConfig) + "\n", { mode: 0o600 });
-      saved = nextConfig;
-      projectId = nextProject;
-      region = nextRegion;
-      flexUnavailableForSession = false;
-
       try {
         const choices = await availableModels(nextProject, nextRegion);
         if (!choices.length) throw new Error(`No Gemini text models found in ${nextRegion}.`);
-        const tools: Array<[ModelUse, string]> = [["short", "web_search"], ["long", "web_research"], ["fetch", "web_fetch"]];
-        const nextModels = { ...saved.models };
-        const nextThinking = { ...thinking };
-        for (const [key, tool] of tools) {
-          const keep = `Keep ${models[key]}`;
-          const model = await ctx.ui.select(`Model for ${tool}`, [keep, ...choices.filter((c) => c !== models[key])]);
-          if (!model) return;
-          if (model !== keep) {
-            await checkModel(model, nextProject, nextRegion);
-            nextModels[key] = model;
-          }
-          const keepThinking = `Keep ${thinking[key]}`;
-          const level = await ctx.ui.select(
-            `Thinking level for ${tool} (model support varies)`,
-            [keepThinking, ...THINKING_LEVELS.filter((value) => value !== thinking[key])],
-          );
-          if (!level) return;
-          if (level !== keepThinking) nextThinking[key] = level as ThinkingLevel;
-        }
-        const updated = { ...saved, models: nextModels, thinking: nextThinking };
-        writeFileSync(CONFIG_FILE, JSON.stringify(updated) + "\n", { mode: 0o600 });
-        saved = updated;
-        models = { ...models, ...nextModels };
-        thinking = nextThinking;
-        ctx.ui.notify(
-          tools.map(([key, tool]) => `${tool}: ${models[key]} (thinking: ${thinking[key]})`).join(", ") +
-          ". Saved for future Pi sessions. Default thinking uses the model's own setting.",
-          "info",
-        );
+        const updates = await chooseModels(ctx, "vertex", choices, (model) => checkModel(model, nextProject, nextRegion));
+        if (!updates) return;
+        saveToolSettings("vertex", updates, nextConfig);
+        projectId = nextProject;
+        region = nextRegion;
+        flexUnavailableForSession = false;
+        selectBackend("vertex");
+        ctx.ui.notify(`Google Cloud / Vertex AI selected (${projectId}, ${region}). Settings saved.`, "info");
       } catch (err) {
-        ctx.ui.notify(`Project and region saved. ${err instanceof Error ? err.message : String(err)}`, "error");
+        ctx.ui.notify(`Could not finish Vertex setup: ${err instanceof Error ? err.message : String(err)}`, "error");
       }
     },
   });
 
-  pi.registerCommand("search-thinking", {
-    description: "Show or save the thinking level for web_search, web_research, or web_fetch.",
+  pi.registerCommand("search-backend", {
+    description: "Show or select the Developer API or Vertex AI backend.",
     handler: async (args, ctx) => {
-      const toolKeys: Record<string, ModelUse> = {
-        web_search: "short",
-        web_research: "long",
-        web_fetch: "fetch",
-      };
-      const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
-      if (parts.length === 0 || (parts.length === 1 && parts[0] === "status")) {
-        ctx.ui.notify(
-          Object.entries(toolKeys).map(([tool, key]) => `${tool}: ${thinking[key]}`).join(", "),
-          "info",
-        );
-        return;
-      }
-      const [tool, level] = parts;
-      const key = Object.hasOwn(toolKeys, tool) ? toolKeys[tool] : undefined;
-      if (parts.length !== 2 || !key || !THINKING_LEVELS.includes(level as ThinkingLevel)) {
-        ctx.ui.notify(
-          "Usage: /search-thinking [status | <web_search|web_research|web_fetch> <default|minimal|low|medium|high>]",
-          "error",
-        );
-        return;
-      }
-      const nextThinking = { ...saved.thinking, [key]: level as ThinkingLevel };
-      const nextConfig = { ...saved, thinking: nextThinking };
+      const backend = args.trim().toLowerCase();
       try {
-        writeFileSync(CONFIG_FILE, JSON.stringify(nextConfig) + "\n", { mode: 0o600 });
-        saved = nextConfig;
-        thinking = { ...thinking, [key]: level as ThinkingLevel };
-        ctx.ui.notify(
-          `${tool}: ${level}. Saved for future Pi sessions; effective on the next call. ` +
-          "Supported levels depend on the selected model; default uses the model's own setting.",
-          "info",
-        );
+        if (!backend || backend === "status") {
+          ctx.ui.notify(activeBackend ? `Gemini Search backend: ${BACKEND_LABELS[activeBackend]}.` : "No Gemini backend selected. Run /setup-search.", "info");
+          return;
+        }
+        if (backend !== "developer" && backend !== "vertex") throw new Error("Usage: /search-backend [developer|vertex|status]");
+        if (backend === "vertex" && !projectId) throw new Error("No Vertex AI project configured. Run /setup-search.");
+        if (backend === "developer") resolveDeveloperKey(AGENT_DIR);
+        selectBackend(backend);
+        ctx.ui.notify(`Gemini Search backend: ${BACKEND_LABELS[backend]}.`, "info");
       } catch (err) {
-        ctx.ui.notify(`Thinking setting not saved: ${err instanceof Error ? err.message : String(err)}`, "error");
+        ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
       }
     },
   });
+
+  for (const field of ["model", "thinking"] as const) {
+    pi.registerCommand(`search-${field}`, {
+      description: `Show or set the ${field} for the active Gemini search backend.`,
+      handler: async (args, ctx) => {
+        try {
+          const backend = requireBackend();
+          const input = args.trim().toLowerCase();
+          if (!input || input === "status") {
+            ctx.ui.notify(Object.keys(TOOL_KEYS).map((tool) => `${tool}: ${toolSettings(backend, tool as ToolName)[field]}`).join(", "), "info");
+            return;
+          }
+          const [name, value, ...extra] = input.split(/\s+/);
+          const usage = `Usage: /search-${field} <web_search|web_research|web_fetch> ${field === "thinking" ? `<${THINKING_LEVELS.join("|")}>` : "<gemini-model-id|default>"}`;
+          if (!Object.hasOwn(TOOL_KEYS, name) || !value || extra.length) throw new Error(usage);
+          const tool = name as ToolName;
+          let update: Partial<ToolSettings>;
+          if (field === "model" && (isModelId(value) || value === "default")) {
+            const defaultModel = backend === "vertex" ? vertexDefaults[TOOL_KEYS[tool]] : developerDefaults[tool].model;
+            const model = value === "default" ? defaultModel : value;
+            update = /^gemini-2\.5(?:-|$)/.test(model) ? { model, thinking: "default" } : { model };
+          } else if (field === "thinking" && isThinkingLevel(value)) {
+            if (value !== "default" && /^gemini-2\.5(?:-|$)/.test(toolSettings(backend, tool).model)) {
+              throw new Error("Gemini 2.5 requires default thinking here.");
+            }
+            update = { thinking: value };
+          } else {
+            throw new Error(usage);
+          }
+          saveToolSettings(backend, { [tool]: update });
+          const setting = toolSettings(backend, tool);
+          ctx.ui.notify(`${tool}: ${setting[field]}. Saved for future Pi sessions; effective on the next call.`, "info");
+        } catch (err) {
+          ctx.ui.notify(`Search setting not saved: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+      },
+    });
+  }
 
   pi.registerCommand("search-pricing", {
     description: "Show or set the Vertex Gemini Search pricing tier: flex or standard.",
     handler: async (args, ctx) => {
       const choice = args.trim().toLowerCase();
+      if (activeBackend !== "vertex") {
+        ctx.ui.notify(activeBackend === "developer"
+          ? "Gemini Developer API uses Standard only. Standard does not mean free; check billing in AI Studio."
+          : "Choose a Gemini search backend with /setup-search.", choice === "flex" ? "error" : "info");
+        return;
+      }
       if (choice === "flex") {
         pricingPreference = "flex";
         flexUnavailableForSession = false;
@@ -969,7 +1131,8 @@ export default function (pi: ExtensionAPI) {
           details: {
             model: result.model,
             endpoint: result.endpoint,
-            region,
+            backend: result.backend,
+            region: result.region,
             serviceTier: result.serviceTier,
             depth: "short",
             thinkingLevel: result.thinkingLevel,
@@ -980,6 +1143,7 @@ export default function (pi: ExtensionAPI) {
             truncated: result.truncated,
             finishReason: result.finishReason,
             cost: result.cost,
+            usage: result.usage,
           },
         };
       } catch (err) {
@@ -1012,7 +1176,8 @@ export default function (pi: ExtensionAPI) {
           details: {
             model: result.model,
             endpoint: result.endpoint,
-            region,
+            backend: result.backend,
+            region: result.region,
             serviceTier: result.serviceTier,
             depth: "fetch",
             thinkingLevel: result.thinkingLevel,
@@ -1023,6 +1188,7 @@ export default function (pi: ExtensionAPI) {
             truncated: result.truncated,
             finishReason: result.finishReason,
             cost: result.cost,
+            usage: result.usage,
           },
         };
       } catch (err) {
@@ -1058,7 +1224,8 @@ export default function (pi: ExtensionAPI) {
           details: {
             model: result.model,
             endpoint: result.endpoint,
-            region,
+            backend: result.backend,
+            region: result.region,
             serviceTier: result.serviceTier,
             depth: "long",
             thinkingLevel: result.thinkingLevel,
@@ -1069,6 +1236,7 @@ export default function (pi: ExtensionAPI) {
             truncated: result.truncated,
             finishReason: result.finishReason,
             cost: result.cost,
+            usage: result.usage,
           },
         };
       } catch (err) {
