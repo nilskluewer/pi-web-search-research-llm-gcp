@@ -1,5 +1,5 @@
 {
-  "name": "pi-web-search-research",
+  "name": "pi-web-search-research-llm-gcp",
   "version": "0.5.0",
   "description": "Grounded web search, research, and URL fetching for the Pi coding agent, via the Gemini Developer API or Google Cloud Vertex AI.",
   "type": "module",
