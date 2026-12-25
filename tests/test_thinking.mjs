@@ -5,28 +5,32 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-// Contract: use the requested release defaults; each saved tool setting must reach only
+// Contract: never choose a model implicitly; each saved tool setting must reach only
 // that tool's Vertex request. "default" must omit thinkingConfig, not send OFF.
 // Real model capability/latency is outside these deterministic request tests.
 const source = readFileSync(process.env.THINKING_TEST_SOURCE ?? new URL("../extensions/vertex-gemini-search.ts", import.meta.url), "utf8");
 let moduleId = 0;
 
-async function load(directory) {
+async function load(directory, managed = () => undefined) {
   const code = source
     .replace(/^import \{ getAgentDir,.*\} from "@earendil-works\/pi-coding-agent";$/m, `const getAgentDir = () => ${JSON.stringify(directory)};`)
+    .replace('"./model-policy.ts"', JSON.stringify(new URL('../extensions/model-policy.ts', import.meta.url).href))
     .replace('"./gemini-developer.ts"', JSON.stringify(new URL('../extensions/gemini-developer.ts', import.meta.url).href))
     .replace('import { Text } from "@earendil-works/pi-tui";', 'const Text = class {};')
     .replace('import { Type } from "typebox";', 'const Type = new Proxy({}, { get: () => () => ({}) });');
   const extension = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(code)).toString("base64")}#${moduleId++}`);
   const commands = new Map();
   const tools = new Map();
-  extension.default({ registerCommand: (name, value) => commands.set(name, value), registerTool: (value) => tools.set(value.name, value) });
+  extension.default({ events: { emit(name, reply) {
+    assert.equal(name, "nilskluewer:gcp-search:v1");
+    reply(managed());
+  } }, registerCommand: (name, value) => commands.set(name, value), registerTool: (value) => tools.set(value.name, value) });
   const notifications = [];
   const context = { ui: { notify: (message, level) => notifications.push({ message, level }) } };
   return {
     notifications,
     command: (args, name = "search-thinking", ctx = context) => commands.get(name).handler(args, ctx),
-    execute: (name) => tools.get(name).execute("test", name === "web_fetch" ? { url: "https://example.com/" } : { query: "test" }),
+    execute: (name, signal) => tools.get(name).execute("test", name === "web_fetch" ? { url: "https://example.com/" } : { query: "test" }, signal),
   };
 }
 
@@ -37,6 +41,10 @@ async function fixture(fn) {
   writeFileSync(configPath, JSON.stringify(original));
   const previousFetch = globalThis.fetch;
   const previousToken = process.env.VERTEX_ACCESS_TOKEN;
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousProject = process.env.VERTEX_PROJECT_ID;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.VERTEX_PROJECT_ID;
   process.env.VERTEX_ACCESS_TOKEN = "test-token";
   const requests = [];
   const network = [];
@@ -49,30 +57,41 @@ async function fixture(fn) {
   try { await fn({ directory, configPath, original, requests, network, app: await load(directory) }); }
   finally {
     globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+    if (previousProject !== undefined) process.env.VERTEX_PROJECT_ID = previousProject;
     if (previousToken === undefined) delete process.env.VERTEX_ACCESS_TOKEN;
     else process.env.VERTEX_ACCESS_TOKEN = previousToken;
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-test("release defaults use the requested models and thinking levels", async () => {
-  await fixture(async ({ directory, configPath, requests }) => {
+test("unconfigured tools make no requests; explicit environment models survive reset and reload", async () => {
+  await fixture(async ({ directory, configPath, network, requests }) => {
     writeFileSync(configPath, JSON.stringify({ projectId: "sample-project", region: "eu" }));
     const variables = ["GEMINI_MODEL_SHORT", "GEMINI_MODEL_LONG", "GEMINI_MODEL_FETCH"];
-    const previous = variables.map((name) => process.env[name]);
+    const previous = variables.map(name => process.env[name]);
     try {
       for (const name of variables) delete process.env[name];
+      for (const backend of ["vertex", "developer"]) {
+        writeFileSync(join(directory, "web-search-research.json"), JSON.stringify({backend}));
+        const app = await load(directory);
+        for (const tool of ["web_search", "web_research", "web_fetch"]) {
+          assert.match((await app.execute(tool)).content[0].text, /not configured.*\/search-setup/);
+        }
+        await app.command("status", "search-model");
+        assert.match(app.notifications.at(-1).message, /web_search: Not configured/);
+      }
+      assert.equal(network.length, 0);
+      rmSync(join(directory, "web-search-research.json"));
+      process.env.GEMINI_MODEL_SHORT = "gemini-env";
       const app = await load(directory);
-      for (const [tool, model, level] of [
-        ["web_search", "gemini-3.8-flash", "medium"],
-        ["web_research", "gemini-4-argon", "medium"],
-        ["web_fetch", "gemini-3.5-flash-lite", "low"],
-      ]) {
-        const result = await app.execute(tool);
-        assert.equal(result.details.model, model);
-        assert.equal(result.details.thinkingLevel, level);
-        assert.ok(result.details.endpoint.endsWith(`/models/${model}:generateContent`));
-        assert.deepEqual(requests.at(-1).generationConfig.thinkingConfig, { thinkingLevel: level.toUpperCase() });
+      await app.command("web_search gemini-saved", "search-model");
+      assert.equal((await app.execute("web_search")).details.model, "gemini-saved");
+      await app.command("web_search default", "search-model");
+      for (const instance of [app, await load(directory)]) {
+        assert.equal((await instance.execute("web_search")).details.model, "gemini-env");
+        assert.equal(requests.at(-1).generationConfig.thinkingConfig, undefined);
       }
     } finally {
       variables.forEach((name, index) => {
@@ -86,7 +105,7 @@ test("release defaults use the requested models and thinking levels", async () =
 test("all tools accept each level, persist it, and send the exact Vertex field", async () => {
   await fixture(async ({ app, requests, configPath, original, directory }) => {
     for (const [tool, key] of [["web_search", "short"], ["web_research", "long"], ["web_fetch", "fetch"]]) {
-      for (const level of ["minimal", "low", "medium", "high", "default"]) {
+      for (const level of ["minimal", "low", "medium", "high", "xhigh", "default"]) {
         await app.command(`${tool} ${level}`);
         assert.equal(app.notifications.at(-1).level, "info");
         const saved = JSON.parse(readFileSync(configPath, "utf8"));
@@ -118,14 +137,14 @@ test("status and invalid arguments do not change saved or active settings", asyn
     const before = readFileSync(configPath, "utf8");
     for (const args of ["", "status"]) {
       await app.command(args);
-      assert.match(app.notifications.at(-1).message, /web_search: medium, web_research: medium, web_fetch: low/);
+      assert.match(app.notifications.at(-1).message, /web_search: default, web_research: default, web_fetch: default/);
     }
     for (const args of ["web_search", "web_search turbo", "unknown low", "__proto__ low", "web_fetch low extra", "status high"]) {
       await app.command(args);
       assert.equal(app.notifications.at(-1).level, "error", args);
       assert.equal(readFileSync(configPath, "utf8"), before);
     }
-    assert.equal((await app.execute("web_search")).details.thinkingLevel, "medium");
+    assert.equal((await app.execute("web_search")).details.thinkingLevel, "default");
   });
 });
 
@@ -158,6 +177,7 @@ test("unified search keeps backend credentials, requests, and settings isolated"
       const developerTool = await (await load(directory)).execute("web_search");
       assert.equal(developerTool.details.model, "gemini-2.5-flash");
       assert.equal(requests.at(-1).generationConfig.thinkingConfig, undefined);
+      await app.command("web_fetch gemini-fetch", "search-model");
       const page = await app.execute("web_fetch");
       assert.equal(page.details.backend, "developer");
       assert.deepEqual(requests.at(-1).tools, [{url_context: {}}]);
@@ -176,11 +196,46 @@ test("unified search keeps backend credentials, requests, and settings isolated"
   });
 });
 
+test("Developer paid key is only used once on timeout, never on quota, cancellation or success", async () => {
+  await fixture(async ({ directory, configPath }) => {
+    rmSync(configPath);
+    process.env.GEMINI_API_KEY = "primary";
+    writeFileSync(join(directory, "gemini-search-timeout.key"), "paid\n", { mode: 0o600 });
+    const app = await load(directory);
+    await app.command("web_search gemini-test", "search-model");
+    for (const scenario of [200, 408, 504, 429, "timeout", "paid failure", "cancel"]) {
+      const keys = [];
+      globalThis.fetch = async (_, options) => {
+        keys.push(options.headers["X-Goog-Api-Key"]);
+        if (keys.length === 1) {
+          if (scenario === "timeout") throw new DOMException("deadline", "TimeoutError");
+          if (scenario === "cancel") { controller.abort(); throw new DOMException("deadline", "TimeoutError"); }
+          if (scenario !== 200) return new Response(null, {status: scenario === "paid failure" ? 504 : scenario, headers: {"retry-after":"0"}});
+        }
+        if (scenario === "paid failure") throw new Error("offline");
+        if (scenario === 429) return new Response(null, {status: 429, headers: {"retry-after":"0"}});
+        return Response.json({ candidates: [{content: {parts: [{text: "Answer"}]}}] });
+      };
+      const controller = new AbortController();
+      const result = await app.execute("web_search", controller.signal).catch(() => undefined);
+      if (scenario === 429) assert.deepEqual(keys, Array(4).fill("primary"));
+      else if (scenario === 200 || scenario === "cancel") assert.deepEqual(keys, ["primary"]);
+      else {
+        assert.deepEqual(keys, ["primary", "paid"]);
+        if (scenario !== "paid failure") assert.match(result.content[0].text, /paid timeout fallback/);
+      }
+    }
+  });
+});
+
 test("Developer setup displays a paginated catalog, keeps manual entry, and writes nothing when cancelled", async () => {
-  await fixture(async ({ directory, app }) => {
-    const previousKey = process.env.GEMINI_API_KEY;
+  await fixture(async ({ directory, configPath }) => {
     const originalFetch = globalThis.fetch;
+    rmSync(configPath);
     process.env.GEMINI_API_KEY = "developer-key";
+    const app = await load(directory);
+    await app.command("status", "search-backend");
+    assert.match(app.notifications.at(-1).message, /Developer API/);
     const calls = [];
     const developerPath = join(directory, "gemini-search.json");
     const selectionPath = join(directory, "web-search-research.json");
@@ -189,38 +244,194 @@ test("Developer setup displays a paginated catalog, keeps manual entry, and writ
       assert.deepEqual(options.headers, { "X-Goog-Api-Key": "developer-key" });
       const model = (id, method = "generateContent") => ({ name: `models/${id}`, supportedGenerationMethods: [method] });
       if (url.searchParams.has("pageToken")) {
-        return Response.json({models: [model("gemini-2.5-flash"), model("gemini-image-generation")]});
+        return Response.json({models: [model("gemini-2.5-flash-lite"), model("gemini-2.5-pro"), model("gemini-4-neon"), {...model("gemini-5-old"), launchStage:"DEPRECATED"}, model("gemini-transcribe-1"), model("gemini-nano-banana-3"), model("gemini-image-generation")]});
       }
-      return Response.json({models: [model("gemini-2.5-flash"), model("gemini-2.5-flash-lite"), model("gemini-embedding", "embedContent")], nextPageToken: "second"});
+      return Response.json({models: [model("gemini-2.5-flash"), model("gemini-3.5-flash-lite"), model("gemini-embedding", "embedContent")], nextPageToken: "second"});
     };
     try {
-      const label = "Gemini Developer API (API key)";
       const prompts = [];
-      let choices = [label, "gemini-2.5-flash", "Keep default", undefined];
+      let choices = ["Web Search", "gemini-3.5-flash-lite", "default", undefined];
       const ctx = {hasUI: true, ui: {
         select: async (title, items) => {
           prompts.push({ title, items });
           const choice = choices.shift();
-          if (choice !== undefined) assert.ok(items.includes(choice));
-          return choice;
+          if (choice === undefined) return;
+          const item = items.find(option => option === choice || option.startsWith(choice + " "));
+          assert.ok(item, `${choice} missing from ${items}`);
+          return item;
         },
         input: async () => { throw new Error("catalog selection should not prompt for text"); },
         notify: (message, level) => { assert.notEqual(level, "error", message); },
       }};
       await app.command("", "setup-search", ctx);
       assert.deepEqual(calls, [null, "second"]);
-      assert.deepEqual(prompts[1].items, ["Keep gemini-2.5-flash-lite", "gemini-2.5-flash", "Enter a model ID manually…"]);
+      assert.deepEqual(prompts[1].items, ["gemini-4-neon", "gemini-3.5-flash-lite", "Enter a model ID manually…"]);
       assert.throws(() => readFileSync(developerPath), {code: "ENOENT"});
       assert.throws(() => readFileSync(selectionPath), {code: "ENOENT"});
-      choices = [label, "gemini-2.5-flash", "Keep default", "Keep gemini-2.5-flash", "Keep default", "Keep gemini-2.5-flash-lite", "Keep default"];
-      await app.command("", "setup-search", ctx);
-      assert.equal(JSON.parse(readFileSync(developerPath, "utf8")).web_search.model, "gemini-2.5-flash");
+      assert.match(prompts[0].items.join("\n"), /API Key +Configured/);
+      assert.doesNotMatch(prompts[0].items.join("\n"), /Project|Location|developer-key/);
+      choices = ["Test connection", "Back to settings", "Web Search", "gemini-3.5-flash-lite", "default", "Done"];
+      await app.command("", "search-setup", ctx);
+      assert.ok(prompts.some(p => p.title.includes("Gemini Developer API: Catalog reachable")));
+      assert.equal(JSON.parse(readFileSync(developerPath, "utf8")).web_search.model, "gemini-3.5-flash-lite");
       assert.deepEqual(JSON.parse(readFileSync(selectionPath, "utf8")), { backend: "developer" });
     } finally {
       globalThis.fetch = originalFetch;
-      if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
-      else process.env.GEMINI_API_KEY = previousKey;
     }
+  });
+});
+
+test("legacy models stay saved until explicit bulk selection; cancel and reset are safe", async () => {
+  await fixture(async ({ directory, configPath }) => {
+    rmSync(configPath);
+    process.env.GEMINI_API_KEY = "developer-key";
+    const path = join(directory, "gemini-search.json");
+    const previous = {
+      web_search: { model: "gemini-2.5-flash-lite", thinking: "default" },
+      web_research: { model: "gemini-2.5-flash" },
+      web_fetch: { model: "gemini-3.5-flash-lite", thinking: "low" },
+    };
+    writeFileSync(path, JSON.stringify(previous));
+    const app = await load(directory);
+    globalThis.fetch = async () => Response.json({models: [
+      {name: "models/gemini-future", supportedGenerationMethods: ["generateContent"]},
+    ]});
+    for (const steps of [["Done"], ["Use one model", "gemini-future", undefined], ["Use one model", "gemini-future", "Done"]]) {
+      let first = true;
+      await app.command("", "search-setup", { hasUI: true, ui: {
+        select: async (_, options) => {
+          assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), previous);
+          if (first) assert.match(options.join("\n"), /gemini-2.5-flash-lite.*not listed/);
+          first = false;
+          const step = steps.shift();
+          return step && options.find(option => option.startsWith(step));
+        },
+        notify: (message, level) => assert.notEqual(level, "error", message),
+      }});
+      assert.equal(steps.length, 0);
+    }
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    assert.deepEqual(Object.values(saved).map(x => x.model), Array(3).fill("gemini-future"));
+    assert.equal(saved.web_fetch.thinking, "low");
+    globalThis.fetch = async () => new Response("raw response should not appear", {status: 404});
+    const error = (await app.execute("web_search")).content[0].text;
+    assert.match(error, /404.*gemini-future.*\/search-setup/);
+    assert.doesNotMatch(error, /raw response/);
+    await app.command("web_search default", "search-model");
+    assert.match((await (await load(directory)).execute("web_search")).content[0].text, /not configured/);
+  });
+});
+
+test("switching to the Developer API clears prior Cloud failures and never sends Cloud credentials", async () => {
+  await fixture(async ({directory}) => {
+    process.env.GEMINI_API_KEY = "test-key";
+    writeFileSync(join(directory, "web-search-research.json"), JSON.stringify({backend:"vertex"}));
+    const app = await load(directory);
+    const titles = [];
+    const steps = ["Test connection", "Back to settings", "Backend", "Gemini Developer API", "Test connection", "Back to settings", undefined];
+    globalThis.fetch = async (url, opts) => {
+      if (url.hostname !== "generativelanguage.googleapis.com") throw new Error("Cloud failure");
+      assert.deepEqual(opts.headers, {"X-Goog-Api-Key": "test-key"});
+      return Response.json({models: []});
+    };
+    await app.command("", "search-setup", {hasUI:true, ui:{
+      select: async (title, items) => {
+        titles.push(title);
+        const step = steps.shift();
+        return step && items.find(item => item.startsWith(step));
+      },
+      notify: msg => assert.fail(msg),
+    }});
+    assert.match(titles[0], /Cloud failure/);
+    assert.match(titles[1], /Connection failed.*Google Cloud.*\n\nCloud failure/);
+    assert.doesNotMatch(titles.slice(2).join(" "), /Cloud failure/);
+    assert.match(titles.at(-2), /Gemini Developer API: Catalog reachable/);
+    assert.match(titles.at(-2), /Web Search +Not configured/);
+    assert.match(titles.at(-1), /Web Search Settings/);
+  });
+});
+
+test("managed Cloud authentication is opt-in, pins the target and never falls back to standalone", async () => {
+  await fixture(async ({directory, configPath, original, network}) => {
+    const calls = [];
+    let connection = {
+      project: "managed-project", location: "global", authMode: "adc",
+      async request(url, init) {
+        calls.push(url);
+        assert.equal(init.headers.Authorization, undefined);
+        assert.equal(init.redirect, "error");
+        if (url.endsWith(":generateContent")) return Response.json({candidates:[{content:{parts:[{text:"ok"}]}}]});
+        return Response.json({publisherModels: []});
+      },
+    };
+    const app = await load(directory, () => connection);
+    for (const exit of [undefined, "Done"]) {
+      const steps = ["Authentication", "Use /gcp-setup · managed-project/global", exit];
+      await app.command("", "search-setup", {hasUI:true, ui:{
+        select: async (_, choices) => {
+          const step = steps.shift();
+          if (!step) return;
+          const choice = choices.find(item => item.startsWith(step));
+          assert.ok(choice);
+          return choice;
+        },
+        notify: (message, level) => assert.notEqual(level, "error", message),
+      }});
+      assert.equal(steps.length, 0);
+      if (!exit) assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
+    }
+    assert.equal(calls.filter(url => url.endsWith(":countTokens")).length, 3);
+    const reloaded = await load(directory, () => connection);
+    assert.equal((await reloaded.execute("web_search")).details.region, "global");
+    assert.ok(calls.at(-1).includes("/projects/managed-project/locations/global/"));
+    const before = network.length;
+    connection = {...connection, location:"eu"};
+    assert.match((await reloaded.execute("web_search")).content[0].text, /approve the change/);
+    connection = undefined;
+    assert.match((await reloaded.execute("web_search")).content[0].text, /pi install npm:/);
+    assert.equal(network.length, before);
+  });
+});
+
+test("missing gcloud explains PATH and restart, not an expired login", async () => {
+  await fixture(async ({app, directory}) => {
+    const old = process.env.PATH;
+    try {
+      process.env.PATH = directory;
+      delete process.env.VERTEX_ACCESS_TOKEN;
+      const result = await app.execute("web_search");
+      assert.match(result.content[0].text, /gcloud not found.*PATH.*gcloud --version.*restart Pi/);
+    } finally { process.env.PATH = old; }
+  });
+});
+
+test("Vertex setup rechecks all tools in the draft region and fails closed on an unavailable model", async () => {
+  await fixture(async ({app, configPath, original}) => {
+    const hosts = [];
+    const errors = [];
+    const steps = ["Location", "Done", undefined];
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(input);
+      assert.equal(options.redirect, "error");
+      hosts.push(url.host);
+      if (url.pathname.endsWith(":countTokens")) {
+        assert.match(url.pathname, /\/locations\/us\//);
+        return new Response("not available", {status:404});
+      }
+      return Response.json({publisherModels: [{name:"publishers/google/models/gemini-new-flash"}]});
+    };
+    await app.command("", "search-setup", {hasUI:true, ui:{
+      select: async (_, choices) => {
+        const step = steps.shift();
+        if (step === "Done") assert.match(choices.join("\n"), /not listed in us/);
+        return step && choices.find(c => c.startsWith(step));
+      },
+      input: async () => "us",
+      notify: (message, level) => { if (level === "error") errors.push(message); },
+    }});
+    assert.deepEqual(hosts, ["aiplatform.eu.rep.googleapis.com", "aiplatform.us.rep.googleapis.com", "aiplatform.us.rep.googleapis.com"]);
+    assert.match(errors[0], /not available in us/);
+    assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
   });
 });
 
@@ -231,6 +442,6 @@ test("failed persistence does not change the active thinking level", async () =>
     await app.command("web_search low");
     assert.equal(app.notifications.at(-1).level, "error");
     assert.match(app.notifications.at(-1).message, /not saved/);
-    assert.equal((await app.execute("web_search")).details.thinkingLevel, "medium");
+    assert.equal((await app.execute("web_search")).details.thinkingLevel, "default");
   });
 });

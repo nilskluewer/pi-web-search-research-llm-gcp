@@ -70,8 +70,8 @@ class SetupSearchTest(unittest.TestCase):
                         prompts.append(event["title"])
                         answer = next(answers)
                         if event["method"] == "select" and answer is not None:
-                            if answer.startswith("Keep"):
-                                answer = event["options"][0]
+                            if answer not in event["options"]:
+                                answer = next((opt for opt in event["options"] if opt.startswith(answer + " ")), answer)
                             self.assertIn(answer, event["options"])
                         send(proc, {"type": "extension_ui_response", "id": event["id"],
                                     **({"cancelled": True} if answer is None else {"value": answer})})
@@ -85,28 +85,30 @@ class SetupSearchTest(unittest.TestCase):
                 send(proc, {"id": "commands", "type": "get_commands"})
                 commands = receive(proc)
                 self.assertIn("setup-search", [c["name"] for c in commands["data"]["commands"]])
-                prompts = setup(proc, iter(["Google Cloud / Vertex AI", project, region, model, "low", big, "Keep", "Keep", "minimal"]))
-                self.assertEqual(len(prompts), 9)
-                self.assertEqual(prompts[3:], [
-                    "Model for web_search", "Thinking level for web_search (model support varies)",
-                    "Model for web_research", "Thinking level for web_research (model support varies)",
-                    "Model for web_fetch", "Thinking level for web_fetch (model support varies)",
-                ])
+                prompts = setup(proc, iter(["Backend", "Google Cloud", "Project", project,
+                                            "Location", region, "Web Search", model, "low",
+                                            "Web Research", big, "medium", "Web Fetch", big, "default",
+                                            "Test connection", "Back to settings", "Done"]))
+                self.assertIn("Connection successful", prompts[-2])
+                self.assertIn(f"Google Cloud ({region})", prompts[-2])
+                self.assertEqual(prompts[-2].count("Listed ·"), 3)
+                self.assertTrue(prompts[0].startswith("Web Search Settings"))
+                self.assertIn("Model for web_fetch", prompts)
                 expected = {"projectId": project, "region": region,
-                            "models": {"short": model, "long": big},
-                            "thinking": {"short": "low", "long": "medium", "fetch": "minimal"}}
+                            "models": {"short": model, "long": big, "fetch": big},
+                            "thinking": {"short": "low", "long": "medium", "fetch": "default"}}
                 self.assertEqual(json.loads(config.read_text()), expected)
                 # Cancel at the final thinking selector after other new choices.
-                setup(proc, iter(["Google Cloud / Vertex AI", "", "", big, "high", "Keep", "low", "Keep", None]))
+                setup(proc, iter(["Web Search", big, "high", "Web Fetch", "Keep", None, None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
-                setup(proc, iter(["Google Cloud / Vertex AI", "another-project", None]))
+                setup(proc, iter(["Project", "another-project", None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
-                setup(proc, iter(["Google Cloud / Vertex AI", "invalid/project"]))
+                setup(proc, iter(["Project", "invalid/project", None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
 
             with start() as proc:
-                prompts = setup(proc, iter(["Google Cloud / Vertex AI", "", "", "Keep", "Keep", "Keep", "Keep", model, "default"]))
-                self.assertEqual(len(prompts), 9)
+                prompts = setup(proc, iter(["Web Fetch", model, "Keep", "Done"]))
+                self.assertEqual(len(prompts), 4)
                 expected["models"]["fetch"] = model
                 expected["thinking"]["fetch"] = "default"
                 self.assertEqual(json.loads(config.read_text()), expected)

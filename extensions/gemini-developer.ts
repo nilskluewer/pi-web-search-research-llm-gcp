@@ -1,3 +1,4 @@
+import { isRetired, newestFirst, type ModelLifecycle } from "./model-policy.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -30,16 +31,16 @@ export async function listDeveloperModels(agentDir: string): Promise<string[]> {
     const url = new URL(MODELS_URL);
     url.searchParams.set("pageSize", "1000");
     if (pageToken) url.searchParams.set("pageToken", pageToken);
-    const response = await fetch(url, { headers, signal });
+    const response = await fetch(url, { headers, signal, redirect: "error", cache: "no-store" });
     if (!response.ok) throw new Error(`Gemini Developer API model list failed (${response.status}).`);
     const page = await response.json() as {
-      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      models?: Array<ModelLifecycle & { name?: string; supportedGenerationMethods?: string[] }>;
       nextPageToken?: string;
     };
     for (const entry of page.models ?? []) {
       const name = entry.name?.replace(/^models\//, "");
       // The catalog does not report entitlement, cost, or grounding capability.
-      if (name && /^gemini-[a-z0-9][a-z0-9.-]*$/.test(name) &&
+      if (!isRetired(entry) && name && /^gemini-[a-z0-9][a-z0-9.-]*$/.test(name) &&
           entry.supportedGenerationMethods?.includes("generateContent") &&
           !/-(?:audio|computer-use|embedding|image|live|robotics|tts)(?:-|$)/.test(name)) {
         names.add(name);
@@ -47,5 +48,5 @@ export async function listDeveloperModels(agentDir: string): Promise<string[]> {
     }
     pageToken = page.nextPageToken;
   } while (pageToken);
-  return [...names].sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+  return newestFirst(names, id => id);
 }

@@ -25,6 +25,7 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { isLegacy, isRetired, newestFirst, type ModelLifecycle } from "./model-policy.ts";
 import { developerEndpoint, listDeveloperModels, resolveDeveloperKey } from "./gemini-developer.ts";
 
 const AGENT_DIR = getAgentDir();
@@ -34,16 +35,17 @@ const BACKEND_FILE = join(AGENT_DIR, "web-search-research.json");
 type Backend = "developer" | "vertex";
 const BACKEND_LABELS: Record<Backend, string> = {
   developer: "Gemini Developer API (API key)",
-  vertex: "Google Cloud / Vertex AI",
+  vertex: "Google Cloud",
 };
 const TOOL_KEYS = { web_search: "short", web_research: "long", web_fetch: "fetch" } as const;
 type ToolName = keyof typeof TOOL_KEYS;
 type ModelUse = (typeof TOOL_KEYS)[ToolName];
-const THINKING_LEVELS = ["default", "minimal", "low", "medium", "high"] as const;
+const THINKING_LEVELS = ["default", "minimal", "low", "medium", "high", "xhigh"] as const;
 type ThinkingLevel = typeof THINKING_LEVELS[number];
 type SearchConfig = {
   projectId?: string;
   region?: string;
+  managedAuth?: boolean;
   models?: Partial<Record<ModelUse, string>>;
   thinking?: Partial<Record<ModelUse, ThinkingLevel>>;
 };
@@ -69,24 +71,26 @@ function writeConfig(path: string, value: unknown): void {
 }
 
 let developer = readConfig<DeveloperConfig>(DEVELOPER_CONFIG_FILE);
-const developerDefaults: Record<ToolName, ToolSettings> = {
-  web_search: { model: "gemini-2.5-flash-lite", thinking: "default" },
-  web_research: { model: "gemini-2.5-flash", thinking: "default" },
-  web_fetch: { model: "gemini-2.5-flash-lite", thinking: "default" },
-};
 const legacyVertex = readConfig<SearchConfig>(CONFIG_FILE);
 let saved: SearchConfig = legacyVertex ?? {};
 const configuredBackend = readConfig<{ backend?: Backend }>(BACKEND_FILE)?.backend;
 const hasVertex = Boolean(legacyVertex?.projectId ?? process.env.VERTEX_PROJECT_ID);
+function hasDeveloperKey(): boolean {
+  try { return Boolean(resolveDeveloperKey(AGENT_DIR)); } catch { return false; }
+}
+const hasDeveloper = Boolean(developer) || hasDeveloperKey();
 let activeBackend: Backend | undefined = configuredBackend === "developer" || configuredBackend === "vertex"
   ? configuredBackend
-  : hasVertex && !developer ? "vertex" : developer && !hasVertex ? "developer" : undefined;
+  : hasVertex && !hasDeveloper ? "vertex" : hasDeveloper && !hasVertex ? "developer" : undefined;
 
 function toolSettings(backend: Backend, tool: ToolName): ToolSettings {
   const key = TOOL_KEYS[tool];
   return backend === "vertex"
     ? { model: models[key], thinking: thinking[key] }
-    : { ...developerDefaults[tool], ...developer?.[tool] };
+    : {
+        model: developer?.[tool]?.model ?? "",
+        thinking: developer?.[tool]?.thinking ?? "default",
+      };
 }
 
 function selectBackend(backend: Backend): void {
@@ -95,22 +99,51 @@ function selectBackend(backend: Backend): void {
 }
 
 function requireBackend(): Backend {
-  if (!activeBackend) throw new Error("Choose a Gemini backend with /setup-search or /search-backend.");
+  if (!activeBackend) throw new Error("Choose a Gemini backend and models with /search-setup.");
   return activeBackend;
 }
 let projectId = saved.projectId ?? process.env["VERTEX_PROJECT_ID"];
 let region = saved.region ?? process.env["VERTEX_REGION"] ?? "eu";
-const vertexDefaults: Record<ModelUse, string> = {
-  short: process.env["GEMINI_MODEL_SHORT"] ?? "gemini-3.8-flash",
-  long: process.env["GEMINI_MODEL_LONG"] ?? "gemini-4-argon",
-  fetch: process.env["GEMINI_MODEL_FETCH"] ?? "gemini-3.5-flash-lite",
+
+type CloudRequest = (url: string, init: RequestInit) => Promise<Response>;
+type ManagedConnection = { project: string; location: string; authMode: string; request: CloudRequest };
+const installHint = "Managed authentication needs @nilskluewer/pi-gcp-agent-platform. Install with pi install npm:@nilskluewer/pi-gcp-agent-platform or update it, then /reload and run /gcp-setup.";
+let getManaged: () => ManagedConnection | null | undefined;
+function managedConnection(project: string | undefined, location: string) {
+  const connection = getManaged();
+  if (connection === undefined) throw new Error(installHint);
+  if (!connection) throw new Error("No Google Cloud project configured. Run /gcp-setup first.");
+  if (connection.project !== project || connection.location !== location) {
+    throw new Error(`/gcp-setup now uses ${connection.project}/${connection.location}. Review Authentication in /search-setup to approve the change.`);
+  }
+  return connection;
+}
+
+function cloudRequest(project: string | undefined, location: string, managed: boolean): CloudRequest {
+  if (managed) return managedConnection(project, location).request;
+  const token = resolveAccessToken();
+  return (url, init) => fetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${token}` } });
+}
+
+function standaloneLabel() {
+  return process.env.VERTEX_ACCESS_TOKEN ? "Access token"
+    : process.env.VERTEX_IMPERSONATE_SERVICE_ACCOUNT ? "gcloud impersonation" : "gcloud";
+}
+
+function managedLabel(connection: ManagedConnection) {
+  const mode = connection.authMode === "adc" ? "ADC"
+    : connection.authMode === "service-account" ? "Service account" : "Impersonation";
+  return `${mode} · /gcp-setup`;
+}
+const environmentModels: Record<ModelUse, string> = {
+  short: process.env.GEMINI_MODEL_SHORT?.trim() ?? "",
+  long: process.env.GEMINI_MODEL_LONG?.trim() ?? "",
+  fetch: process.env.GEMINI_MODEL_FETCH?.trim() ?? "",
 };
-let models = { ...vertexDefaults, ...saved.models };
+let models = { ...environmentModels, ...saved.models };
 const FETCH_PROMPT = "Extract all information from this webpage into Markdown.";
 let thinking: Record<ModelUse, ThinkingLevel> = {
-  short: saved.thinking?.short ?? "medium",
-  long: saved.thinking?.long ?? "medium",
-  fetch: saved.thinking?.fetch ?? "low",
+  short: "default", long: "default", fetch: "default", ...saved.thinking,
 };
 const vertexHost = (location: string) =>
   location === "eu" || location === "us"
@@ -119,41 +152,51 @@ const vertexHost = (location: string) =>
       ? "aiplatform.googleapis.com"
       : `${location}-aiplatform.googleapis.com`;
 const modelPath = (model: string, location = region, project = projectId) => {
-  if (!project) throw new Error("Vertex project ID is missing. Run /setup-search in Pi.");
+  if (!project) throw new Error("Google Cloud project missing. Open /search-setup and choose Authentication → Use /gcp-setup or enter a project.");
+  if (!/^[a-z][a-z0-9-]*$/.test(location) || !/^[a-z0-9-]+$/.test(project) || !/^[a-z0-9.-]+$/.test(model)) {
+    throw new Error("Invalid Google Cloud endpoint settings. Check /search-setup.");
+  }
   return `https://${vertexHost(location)}/v1/projects/${project}/locations/${location}/publishers/google/models/${model}`;
 };
 const vertexEndpoint = (model: string) => `${modelPath(model)}:generateContent`;
 
-async function availableModels(project: string, location: string): Promise<string[]> {
-  const headers = { Authorization: `Bearer ${resolveAccessToken()}`, "X-Goog-User-Project": project };
+async function availableModels(project: string, location: string, managed: boolean): Promise<string[]> {
+  if (!/^[a-z][a-z0-9-]*$/.test(location)) throw new Error("Invalid Google Cloud location. Check /search-setup.");
+  const request = cloudRequest(project, location, managed);
+  const headers = { "X-Goog-User-Project": project, "Accept-Encoding": "identity" };
   const names = new Set<string>();
   let pageToken = "";
   do {
     const url = new URL(`https://${vertexHost(location)}/v1beta1/publishers/google/models`);
     url.searchParams.set("pageSize", "100");
     if (pageToken) url.searchParams.set("pageToken", pageToken);
-    const response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
-    if (!response.ok) throw new Error(`Vertex model list failed (${response.status}). Check your credentials and region.`);
+    const response = await request(url.href, { headers, redirect: "error", signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) {
+      const hint = response.status === 401
+        ? managed ? "Check credentials in /gcp-setup." : process.env.VERTEX_ACCESS_TOKEN ? "Refresh VERTEX_ACCESS_TOKEN and restart Pi." : "Run gcloud auth login."
+        : response.status === 403 ? "Check project permissions, billing and whether the Google Cloud AI API is enabled."
+        : "Check the selected project and location.";
+      throw new Error(`Model catalog failed (${response.status}). ${hint}`);
+    }
     const data = await response.json() as {
-      publisherModels?: Array<{ name?: string; launchStage?: string }>;
+      publisherModels?: Array<ModelLifecycle & { name?: string }>;
       nextPageToken?: string;
     };
     for (const entry of data.publisherModels ?? []) {
       const name = entry.name?.split("/").pop();
       if (name && /^gemini-[a-z0-9.-]+$/.test(name) &&
           !/(?:image|embedding|tts|live|audio|video)/.test(name) &&
-          entry.launchStage !== "DEPRECATED") names.add(name);
+          !isRetired(entry)) names.add(name);
     }
     pageToken = data.nextPageToken ?? "";
   } while (pageToken);
-  return [...names].sort();
+  return newestFirst(names, id => id);
 }
 
-async function checkModel(model: string, project: string, location: string): Promise<void> {
-  const response = await fetch(`${modelPath(model, location, project)}:countTokens`, {
-    method: "POST",
+async function checkModel(model: string, project: string, location: string, request: CloudRequest): Promise<void> {
+  const response = await request(`${modelPath(model, location, project)}:countTokens`, {
+    method: "POST", redirect: "error",
     headers: {
-      Authorization: `Bearer ${resolveAccessToken()}`,
       "X-Goog-User-Project": project,
       "Content-Type": "application/json",
     },
@@ -207,15 +250,26 @@ function resolveAccessToken(): string {
   try {
     const sa = process.env["VERTEX_IMPERSONATE_SERVICE_ACCOUNT"];
     const args = ["auth", "print-access-token", ...(sa ? [`--impersonate-service-account=${sa}`] : [])];
-    return execFileSync("gcloud", args, {
-      encoding: "utf-8",
+    const token = execFileSync("gcloud", args, {
+      encoding: "utf-8", timeout: 15_000,
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
+    if (!token) throw new Error("Empty gcloud response");
+    return token;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Vertex AI access token not found. Run: gcloud auth login (or set VERTEX_ACCESS_TOKEN). Details: ${msg}`,
-    );
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      throw new Error("gcloud not found on Pi's PATH. Install the Google Cloud CLI, verify gcloud --version, then restart Pi from that terminal. Or choose Authentication → Use /gcp-setup.");
+    }
+    const stderr = (err as { stderr?: string }).stderr ?? "";
+    if (/invalid_grant|invalid_rapt|reauthentication/i.test(stderr)) {
+      throw new Error("The gcloud login expired or was revoked. Run gcloud auth login in a terminal, then retry Test connection.");
+    }
+    if (code === "ETIMEDOUT") throw new Error("gcloud timed out. Check your connection and run gcloud auth login in a terminal.");
+    if (code === "EACCES") throw new Error("Pi cannot execute gcloud. Check its permissions and restart Pi.");
+    throw new Error(process.env.VERTEX_IMPERSONATE_SERVICE_ACCOUNT
+      ? "gcloud impersonation failed. Check gcloud auth login, the service account and Token Creator permissions."
+      : "gcloud could not obtain a token. Run gcloud auth login in a terminal and retry Test connection.");
   }
 }
 
@@ -314,8 +368,10 @@ function hostOf(url: string): string {
 function modelPricingUsdPerMillion(model: string): { input: number; output: number } {
   if (model.includes("3.1-flash-lite")) return { input: 0.25, output: 1.5 };
   if (model.includes("3.5-flash-lite")) return { input: 0.3, output: 2.5 };
-  // Introductory rates through December 31, 2026.
-  if (model.includes("3.7-flash")) return { input: 0.75, output: 3.75 };
+  if (model === "gemini-helium" || model === "gemini-4-helium") return { input: 1.5, output: 7.5 };
+  if (/^gemini-3\.[78]-flash$/.test(model)) {
+    return Date.now() < Date.UTC(2027, 0, 1) ? { input: 0.75, output: 3.75 } : { input: 1.5, output: 7.5 };
+  }
   if (model.includes("3.6-flash")) return { input: 1.5, output: 7.5 };
   if (model.includes("3.5-flash")) return { input: 1.5, output: 9 };
   return { input: 0, output: 0 };
@@ -329,6 +385,7 @@ function money(amount: number, currency: "USD" | "EUR"): string {
 
 function estimateCost(params: {
   model: string;
+  region: string;
   serviceTier: "flex" | "standard";
   usage?: GeminiResponse["usageMetadata"];
   searchQueries: number;
@@ -341,8 +398,9 @@ function estimateCost(params: {
   const totalTokens = params.usage?.totalTokenCount ?? inputTokens + outputTokens;
   const pricing = modelPricingUsdPerMillion(params.model);
   const pricingKnown = pricing.input !== 0 || pricing.output !== 0;
+  const regionalFactor = params.region === "global" ? 1 : 1.1;
   const standardTokenUsd =
-    (inputTokens * pricing.input + outputTokens * pricing.output) / 1_000_000;
+    regionalFactor * (inputTokens * pricing.input + outputTokens * pricing.output) / 1_000_000;
   const tokenDiscount = params.serviceTier === "flex" ? FLEX_TOKEN_DISCOUNT : 1;
   const tokenUsd = standardTokenUsd * tokenDiscount;
   const groundingUsd =
@@ -477,13 +535,25 @@ async function runGemini(
   const backend = requireBackend();
   const tool = detail === "short" ? "web_search" : detail === "long" ? "web_research" : "web_fetch";
   const { model, thinking: thinkingLevel } = toolSettings(backend, tool);
+  if (!model) throw new Error(`${tool} is not configured. Run /search-setup to select a model.`);
   const currentRegion = backend === "vertex" ? region : undefined;
   const endpoint = backend === "vertex" ? vertexEndpoint(model) : developerEndpoint(model);
+  const request: CloudRequest = backend === "vertex" ? cloudRequest(projectId, region, !!saved.managedAuth) : fetch;
   const authHeaders: Record<string, string> = backend === "vertex"
-    ? { Authorization: `Bearer ${resolveAccessToken()}` }
+    ? {}
     : { "X-Goog-Api-Key": resolveDeveloperKey(AGENT_DIR) };
   const preferFlex = backend === "vertex" && pricingPreference === "flex" && !flexUnavailableForSession;
-  const providerName = backend === "vertex" ? "Vertex AI" : "Developer API";
+  let providerName = backend === "vertex" ? "Google Cloud" : "Developer API";
+  let fallbackKey: string | undefined;
+  if (backend === "developer") {
+    try {
+      const key = readFileSync(join(AGENT_DIR, "gemini-search-timeout.key"), "utf8").trim();
+      if (key && key !== authHeaders["X-Goog-Api-Key"]) fallbackKey = key;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Cannot read the search timeout key.");
+    }
+  }
+  let primaryData: GeminiResponse | undefined;
   if (thinkingLevel !== "default" && /^gemini-2\.5(?:-|$)/.test(model)) {
     throw new Error(`${model} does not accept a thinking level. Run /search-thinking ${tool} default.`);
   }
@@ -535,7 +605,9 @@ async function runGemini(
   const doFetch = async (
     serviceTier: "flex" | "standard",
     timeoutMs: number,
+    paidKey?: string,
   ): Promise<Response> => {
+    runSignal.throwIfAborted();
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     // Combine the user's abort signal with our timeout.
     const combined =
@@ -546,16 +618,24 @@ async function runGemini(
       "Content-Type": "application/json",
       ...authHeaders,
     };
+    if (paidKey) headers["X-Goog-Api-Key"] = paidKey;
     if (backend === "vertex" && serviceTier === "flex") {
       headers["X-Vertex-AI-LLM-Shared-Request-Type"] = "flex";
       headers["X-Vertex-AI-LLM-Request-Type"] = "shared";
     }
-    return fetch(endpoint, {
-      method: "POST",
+    return request(endpoint, {
+      method: "POST", redirect: "error",
       headers,
       body: JSON.stringify(buildBody(serviceTier)),
       signal: combined,
     });
+  };
+
+  // Return this promise directly, outside the retry loop's error handling:
+  // a paid attempt must never start another retry or outlive cancellation.
+  const paidAttempt = (key: string) => {
+    providerName = "Developer API (paid timeout fallback)";
+    return doFetch("standard", standardTimeout, key);
   };
 
   /**
@@ -616,12 +696,19 @@ async function runGemini(
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       if (runSignal.aborted) throw new Error("aborted");
       try {
-        const res = await doFetch(serviceTier, timeoutMs);
+        const res = await doFetch(serviceTier, fallbackKey ? Math.min(timeoutMs, 30_000) : timeoutMs);
+        if (fallbackKey && (res.status === 408 || res.status === 504)) {
+          void res.body?.cancel().catch(() => {});
+          return paidAttempt(fallbackKey);
+        }
+        // Include stalls after the response headers in the primary timeout.
+        if (fallbackKey && res.ok) primaryData = await res.json() as GeminiResponse;
         if (res.ok || !RETRYABLE_STATUS.has(res.status)) return res;
         lastResponse = res;
         lastError = undefined;
       } catch (err) {
         if (runSignal.aborted) throw err; // user cancelled
+        if (fallbackKey && err instanceof Error && err.name === "TimeoutError") return paidAttempt(fallbackKey);
         lastError = err;
         lastResponse = undefined;
       }
@@ -671,11 +758,16 @@ async function runGemini(
   }
 
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`${providerName} Gemini API error (${response.status}): ${errText}`);
+    const status = response.status;
+    const hint = status === 429 ? "Quota or rate limit reached. Check usage and billing or retry later."
+      : status === 404 ? `${model} or its endpoint is unavailable. Choose another model in /search-setup.`
+      : status === 401 || status === 403 ? "Check credentials and project permissions in /search-setup."
+      : status === 400 ? `Check the API key, model and thinking level for ${tool} in /search-setup.`
+      : status >= 500 ? "Service unavailable. Try again later." : "Check your settings in /search-setup.";
+    throw new Error(`${providerName} Gemini (${status}): ${hint}`);
   }
 
-  const data = (await response.json()) as GeminiResponse;
+  const data = primaryData ?? (await response.json()) as GeminiResponse;
 
   if (data.error) {
     throw new Error(`${providerName} Gemini API error: ${data.error.message ?? "unknown"}`);
@@ -744,8 +836,8 @@ async function runGemini(
     detail === "fetch"
       ? 0
       : Math.max(groundingQueries.length, sources.length > 0 ? 1 : 0);
-  const cost = backend === "vertex" ? estimateCost({
-    model,
+  const cost = currentRegion ? estimateCost({
+    model, region: currentRegion,
     serviceTier: usedServiceTier,
     usage: data.usageMetadata,
     searchQueries,
@@ -753,7 +845,7 @@ async function runGemini(
   }) : undefined;
   const provenance = summaryLine({
     model,
-    region: currentRegion ? `Vertex AI ${currentRegion}` : "Developer API",
+    region: currentRegion ? `Google Cloud ${currentRegion}` : providerName,
     cost,
     sourceCount: sources.length,
     serviceTier: usedServiceTier,
@@ -885,7 +977,9 @@ function saveToolSettings(
   if (backend === "developer") {
     const next = { ...developer };
     for (const [tool, update] of Object.entries(updates) as [ToolName, Partial<ToolSettings>][]) {
-      next[tool] = { ...next[tool], ...update };
+      const setting = { ...next[tool], ...update };
+      if (update.model === "") delete setting.model;
+      next[tool] = setting;
     }
     writeConfig(DEVELOPER_CONFIG_FILE, next);
     developer = next;
@@ -894,120 +988,238 @@ function saveToolSettings(
   const next = { ...vertexConfig, models: { ...vertexConfig.models }, thinking: { ...vertexConfig.thinking } };
   for (const [tool, update] of Object.entries(updates) as [ToolName, Partial<ToolSettings>][]) {
     const key = TOOL_KEYS[tool];
-    if (update.model !== undefined) next.models[key] = update.model;
+    if (update.model === "") delete next.models[key];
+    else if (update.model !== undefined) next.models[key] = update.model;
     if (update.thinking !== undefined) next.thinking[key] = update.thinking;
   }
   const persisted = {
     ...next,
-    models: Object.keys(next.models).length ? next.models : vertexConfig.models,
+    models: Object.keys(next.models).length ? next.models : undefined,
     thinking: Object.keys(next.thinking).length ? next.thinking : vertexConfig.thinking,
   };
   writeConfig(CONFIG_FILE, persisted);
   saved = persisted;
-  models = { ...models, ...next.models };
+  models = { ...environmentModels, ...next.models };
   thinking = { ...thinking, ...next.thinking };
 }
 
-async function chooseModels(
-  ctx: ExtensionCommandContext,
-  backend: Backend,
-  choices: string[],
-  validate?: (model: string) => Promise<void>,
-): Promise<Partial<Record<ToolName, Partial<ToolSettings>>> | undefined> {
-  const updates: Partial<Record<ToolName, Partial<ToolSettings>>> = {};
-  for (const tool of Object.keys(TOOL_KEYS) as ToolName[]) {
-    const current = toolSettings(backend, tool);
-    const keep = `Keep ${current.model}`;
-    const manual = "Enter a model ID manually…";
-    const title = backend === "developer" ? `Model for ${tool} (catalog does not show Free Tier eligibility)` : `Model for ${tool}`;
-    const selected = await ctx.ui.select(title, [keep, ...choices.filter((choice) => choice !== current.model), manual]);
-    if (selected === undefined) return;
-    let model = selected === keep ? current.model : selected;
-    if (selected === manual) {
-      const input = await ctx.ui.input(`Model ID for ${tool}`, "gemini-…");
-      if (input === undefined) return;
-      model = input.trim();
-    }
-    if (model !== current.model) {
-      if (!isModelId(model)) throw new Error("Use a bare Gemini model ID (gemini-…).");
-      await validate?.(model);
-    }
-    const levels = /^gemini-2\.5(?:-|$)/.test(model) ? ["default"] : THINKING_LEVELS;
-    const keepThinking = `Keep ${current.thinking}`;
-    const level = await ctx.ui.select(`Thinking level for ${tool} (model support varies)`, levels.includes(current.thinking)
-      ? [keepThinking, ...levels.filter((value) => value !== current.thinking)]
-      : [...levels]);
-    if (level === undefined) return;
-    const nextThinking = level === keepThinking ? current.thinking : level;
-    if (!isThinkingLevel(nextThinking)) return;
-    updates[tool] = { ...(model === current.model ? {} : { model }), thinking: nextThinking };
+// Catalogs can still advertise retired Flash models and non-text generators.
+function isSearchCandidate(model: string): boolean {
+  return isModelId(model) && !isLegacy(model) &&
+    !/-(?:audio|computer-use|customtools|decision|embedding|image|live|nano-banana|robotics|transcribe|tts|video)(?:-|$)/.test(model);
+}
+
+async function chooseModel(
+  ctx: ExtensionCommandContext, backend: Backend, tool: ToolName | "all tools",
+  current: ToolSettings, choices: string[], warning?: string,
+): Promise<ToolSettings | undefined> {
+  const keep = `Keep ${current.model}`;
+  const manual = "Enter a model ID manually…";
+  const title = backend === "developer" ? `Model for ${tool} (catalog does not show Free Tier eligibility)` : `Model for ${tool}`;
+  const options = choices.filter(isSearchCandidate).map(choice => choice === current.model ? keep : choice);
+  const selected = await ctx.ui.select(warning ? `${title}\n${warning}` : title, [...options, manual]);
+  if (selected === undefined) return;
+  let model = selected === keep ? current.model : selected;
+  if (selected === manual) {
+    const input = await ctx.ui.input(`Model ID for ${tool}`, "gemini-…");
+    if (input === undefined) return;
+    model = input.trim();
+    if (!isModelId(model)) throw new Error("Use a bare Gemini model ID (gemini-…).");
+    if (!isSearchCandidate(model)) throw new Error("Choose a supported Gemini text model.");
   }
-  return updates;
+  if (tool === "all tools") return { model, thinking: "default" };
+  const levels = /^gemini-2\.5(?:-|$)/.test(model) ? ["default"] : THINKING_LEVELS;
+  const keepThinking = `Keep ${current.thinking}`;
+  const level = await ctx.ui.select(`Thinking level for ${tool} (model support varies)`, (current.model || current.thinking !== "default") && levels.includes(current.thinking)
+    ? [keepThinking, ...levels.filter((value) => value !== current.thinking)]
+    : [...levels]);
+  if (level === undefined) return;
+  const nextThinking = level === keepThinking ? current.thinking : level;
+  if (isThinkingLevel(nextThinking)) return { model, thinking: nextThinking };
+}
+
+const TOOL_LABELS = { web_search: "Web Search", web_research: "Web Research", web_fetch: "Web Fetch" };
+async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
+  if (!ctx.hasUI) return ctx.ui.notify("Run /search-setup in interactive Pi.", "error");
+  let backend: Backend = activeBackend ?? "developer";
+  let project = projectId;
+  let location = region;
+  let managed = !!saved.managedAuth;
+  const edits: Record<Backend, Partial<Record<ToolName, ToolSettings>>> = { developer: {}, vertex: {} };
+  const tools = Object.keys(TOOL_KEYS) as ToolName[];
+  const draft = (tool: ToolName) => edits[backend][tool] ?? toolSettings(backend, tool);
+  const configureAll = "Use one model for all tools";
+  const catalog = async () => {
+    if (backend === "developer") return listDeveloperModels(AGENT_DIR);
+    if (!project) throw new Error("Choose Authentication → Use /gcp-setup or enter a Google Cloud project first.");
+    return availableModels(project, location, managed);
+  };
+  // Only reuse a catalog while the setup target is unchanged. Test connection refreshes it.
+  let target: string | undefined;
+  let listed: string[] | undefined;
+  let connection = "";
+  for (;;) {
+    const vertex = backend === "vertex";
+    const label = vertex ? `Google Cloud (${location})` : "Gemini Developer API";
+    const integration = vertex ? getManaged() : undefined;
+    const nextTarget = vertex ? `vertex:${project}:${location}:${managed}` : "developer";
+    if (target !== nextTarget) {
+      target = nextTarget;
+      connection = "";
+      listed = undefined;
+      if ((vertex ? project : hasDeveloperKey()) && tools.some(tool => draft(tool).model)) {
+        try { listed = await catalog(); }
+        catch (err) {
+          connection = `Cannot verify models: ${err instanceof Error ? err.message : err}`;
+        }
+      }
+    }
+    const rows = new Map<string, string>();
+    const row = (name: string, value: string) => rows.set(`${name.padEnd(17)}${value}`, name);
+    row("Backend", BACKEND_LABELS[backend]);
+    if (vertex) {
+      row("Project", project ?? "Not configured");
+      row("Location", location);
+      row("Authentication", managed
+        ? integration && integration.project === project && integration.location === location
+          ? managedLabel(integration) : "Review /gcp-setup"
+        : standaloneLabel());
+    } else row("API Key", hasDeveloperKey() ? "Configured" : "Not configured");
+    for (const tool of tools) {
+      const setting = draft(tool);
+      const issue = listed && !listed.includes(setting.model)
+        ? ` — not listed in ${vertex ? location : "Developer API"}`
+        : !isSearchCandidate(setting.model) ? " — replace model" : "";
+      row(TOOL_LABELS[tool], setting.model ? `${setting.model} · ${setting.thinking}${issue}` : "Not configured");
+    }
+    const choice = await ctx.ui.select(`Web Search Settings — Done saves the selected backend · Esc cancels${connection ? `\n${label}: ${connection}` : ""}`, [
+      ...rows.keys(), configureAll, "Test connection", "Done",
+    ]);
+    if (!choice) return;
+    const action = rows.get(choice) ?? choice;
+    try {
+      if (action === "Backend") {
+        const selected = await ctx.ui.select("Gemini search backend", Object.values(BACKEND_LABELS));
+        if (selected) backend = selected === BACKEND_LABELS.vertex ? "vertex" : "developer";
+      } else if (action === "API Key") {
+        ctx.ui.notify("Set GEMINI_API_KEY before starting Pi or use gemini.key in Pi's auth.json. Check Free Tier eligibility in AI Studio; a key alone does not guarantee free usage.", "info");
+      } else if (action === "Authentication") {
+        const useManaged = integration
+          ? `Use /gcp-setup · ${integration.project}/${integration.location} · ${integration.authMode}`
+          : integration === null ? "Use /gcp-setup · configure project first" : "Use /gcp-setup · install or update GCP package";
+        const choice = await ctx.ui.select("Google Cloud authentication — Done saves the selected project and location", [
+          useManaged, `Standalone · ${standaloneLabel()}`, "Standalone setup help",
+        ]);
+        if (!choice) continue;
+        if (choice === useManaged) {
+          if (integration === undefined) throw new Error(installHint);
+          if (!integration) throw new Error("Run /gcp-setup to configure a Google Cloud project first.");
+          managed = true;
+          project = integration.project;
+          location = integration.location;
+        } else if (choice === "Standalone setup help") {
+          ctx.ui.notify("Install the Google Cloud CLI, verify gcloud --version and run gcloud auth login. Optional: VERTEX_IMPERSONATE_SERVICE_ACCOUNT. VERTEX_ACCESS_TOKEN bypasses gcloud.", "info");
+        } else {
+          managed = false;
+        }
+      } else if (managed && vertex && (action === "Project" || action === "Location")) {
+        ctx.ui.notify("Change this in /gcp-setup, then reselect Authentication → Use /gcp-setup. Or choose Standalone.", "info");
+      } else if (action === "Project") {
+        const value = (await ctx.ui.input("Google Cloud project ID", project))?.trim();
+        if (!value) continue;
+        if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(value)) throw new Error("Enter a valid Google Cloud project ID.");
+        project = value;
+      } else if (action === "Location") {
+        const value = (await ctx.ui.input("Google Cloud region", location))?.trim();
+        if (!value) continue;
+        if (!/^[a-z][a-z0-9-]*$/.test(value)) throw new Error("Enter a valid Google Cloud region.");
+        location = value;
+      } else if (action === "Test connection") {
+        listed = undefined;
+        const available = await catalog();
+        listed = available;
+        connection = "";
+        const results = tools.map(tool => {
+          const { model } = draft(tool);
+          const status = !model ? "Not configured" : !available.includes(model) ? "Not listed"
+            : !isSearchCandidate(model) ? "Legacy or unsupported" : "Listed";
+          return `${TOOL_LABELS[tool].padEnd(14)}${status}${model ? ` · ${model}` : ""}`;
+        });
+        await ctx.ui.select([
+          "✓ Connection successful",
+          `${label}: Catalog reachable`,
+          "",
+          ...results,
+        ].join("\n"), ["Back to settings"]);
+      } else if (action === "Done") {
+        const updates = edits[backend];
+        if (!tools.some(tool => draft(tool).model)) throw new Error("Select at least one model before saving.");
+        if (vertex) {
+          if (!project) throw new Error("Choose Authentication → Use /gcp-setup or enter a Google Cloud project first.");
+          const changedTarget = project !== projectId || location !== region || managed !== !!saved.managedAuth;
+          const toCheck = changedTarget || backend !== activeBackend ? tools.map(draft) : Object.values(updates);
+          if (managed) managedConnection(project, location);
+          if (toCheck.length) {
+            const request = cloudRequest(project, location, managed);
+            for (const model of new Set(toCheck.map(setting => setting.model).filter(Boolean))) {
+              await checkModel(model, project, location, request);
+            }
+          }
+          if (Object.keys(updates).length || changedTarget) {
+            saveToolSettings(backend, updates, { ...saved, projectId: project, region: location, managedAuth: managed || undefined });
+            projectId = project;
+            region = location;
+            flexUnavailableForSession = false;
+          }
+        } else {
+          resolveDeveloperKey(AGENT_DIR);
+          if (Object.keys(updates).length) saveToolSettings(backend, updates);
+        }
+        selectBackend(backend);
+        ctx.ui.notify(`${BACKEND_LABELS[backend]} selected.${vertex ? "" : " Check Free Tier eligibility in AI Studio."}`, "info");
+        return;
+      } else {
+        const tool = tools.find(name => TOOL_LABELS[name] === action);
+        if (!tool && action !== configureAll) continue;
+        if (!listed) {
+          try { listed = await catalog(); }
+          catch (err) {
+            connection = `${err instanceof Error ? err.message : err} Manual model entry is available.`;
+          }
+        }
+        const current = tool ? draft(tool) : { model: "", thinking: "default" as const };
+        const next = await chooseModel(ctx, backend, tool ?? "all tools", current, listed ?? [], listed ? undefined : `${label}: ${connection}`);
+        if (!next) continue;
+        if (tool) edits[backend][tool] = next;
+        else {
+          for (const name of tools) {
+            const thinking = /^gemini-2\.5(?:-|$)/.test(next.model) ? "default" : draft(name).thinking;
+            edits[backend][name] = { model: next.model, thinking };
+          }
+        }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (action === "Test connection") {
+        connection = "";
+        await ctx.ui.select(`✗ Connection failed — ${label}\n\n${message}`, ["Back to settings"]);
+      } else ctx.ui.notify(`${label}: ${message}`, "error");
+    }
+  }
 }
 
 export default function (pi: ExtensionAPI) {
-  pi.registerCommand("setup-search", {
-    description: "Choose a Gemini backend, models, and thinking levels for the web tools.",
-    handler: async (_args, ctx) => {
-      if (!ctx.hasUI) {
-        ctx.ui.notify("Run /setup-search in interactive Pi.", "error");
-        return;
-      }
-      const backendOptions = activeBackend === "vertex" ? [BACKEND_LABELS.vertex, BACKEND_LABELS.developer] : [BACKEND_LABELS.developer, BACKEND_LABELS.vertex];
-      const backendChoice = await ctx.ui.select("Gemini search backend", backendOptions);
-      if (backendChoice === BACKEND_LABELS.developer) {
-        try {
-          let choices: string[] = [];
-          try {
-            choices = await listDeveloperModels(AGENT_DIR);
-          } catch (err) {
-            ctx.ui.notify(`Couldn't list Developer API models: ${err instanceof Error ? err.message : String(err)}. You can still enter an ID manually.`, "warning");
-          }
-          const updates = await chooseModels(ctx, "developer", choices);
-          if (!updates) return;
-          saveToolSettings("developer", updates);
-          selectBackend("developer");
-          ctx.ui.notify("Gemini Developer API selected. Requests use Standard only. Check AI Studio for billing and Free Tier eligibility.", "info");
-        } catch (err) {
-          ctx.ui.notify(`Developer API settings not applied: ${err instanceof Error ? err.message : String(err)}`, "error");
-        }
-        return;
-      }
-      if (backendChoice !== BACKEND_LABELS.vertex) return;
-      const inputProject = await ctx.ui.input("Vertex project ID (blank keeps current)", projectId ?? "project-id");
-      if (inputProject === undefined) return;
-      const nextProject = inputProject.trim() || projectId;
-      if (!nextProject || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(nextProject)) {
-        ctx.ui.notify("Enter a valid Google Cloud project ID (6–30 lowercase letters, digits, hyphens).", "error");
-        return;
-      }
-      const inputRegion = await ctx.ui.input("Vertex region (blank keeps current)", region);
-      if (inputRegion === undefined) return;
-      const nextRegion = inputRegion.trim() || region;
-      if (!/^[a-z][a-z0-9-]*$/.test(nextRegion)) {
-        ctx.ui.notify("Enter a valid Vertex region (for example: eu or us-central1).", "error");
-        return;
-      }
-      const nextConfig = { ...saved, projectId: nextProject, region: nextRegion };
-      try {
-        const choices = await availableModels(nextProject, nextRegion);
-        if (!choices.length) throw new Error(`No Gemini text models found in ${nextRegion}.`);
-        const updates = await chooseModels(ctx, "vertex", choices, (model) => checkModel(model, nextProject, nextRegion));
-        if (!updates) return;
-        saveToolSettings("vertex", updates, nextConfig);
-        projectId = nextProject;
-        region = nextRegion;
-        flexUnavailableForSession = false;
-        selectBackend("vertex");
-        ctx.ui.notify(`Google Cloud / Vertex AI selected (${projectId}, ${region}). Settings saved.`, "info");
-      } catch (err) {
-        ctx.ui.notify(`Could not finish Vertex setup: ${err instanceof Error ? err.message : String(err)}`, "error");
-      }
-    },
-  });
+  getManaged = () => {
+    let result: ManagedConnection | null | undefined;
+    pi.events.emit("nilskluewer:gcp-search:v1", (connection: ManagedConnection | null) => { result = connection; });
+    return result;
+  };
+  for (const name of ["search-setup", "setup-search"]) {
+    pi.registerCommand(name, { description: "Configure web search and test the connection.", handler: searchSetup });
+  }
 
   pi.registerCommand("search-backend", {
-    description: "Show or select the Developer API or Vertex AI backend.",
+    description: "Show or select the Developer API or Google Cloud backend.",
     handler: async (args, ctx) => {
       const backend = args.trim().toLowerCase();
       try {
@@ -1016,7 +1228,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         if (backend !== "developer" && backend !== "vertex") throw new Error("Usage: /search-backend [developer|vertex|status]");
-        if (backend === "vertex" && !projectId) throw new Error("No Vertex AI project configured. Run /setup-search.");
+        if (backend === "vertex" && !projectId) throw new Error("No Google Cloud project configured. Run /search-setup.");
         if (backend === "developer") resolveDeveloperKey(AGENT_DIR);
         selectBackend(backend);
         ctx.ui.notify(`Gemini Search backend: ${BACKEND_LABELS[backend]}.`, "info");
@@ -1034,7 +1246,7 @@ export default function (pi: ExtensionAPI) {
           const backend = requireBackend();
           const input = args.trim().toLowerCase();
           if (!input || input === "status") {
-            ctx.ui.notify(Object.keys(TOOL_KEYS).map((tool) => `${tool}: ${toolSettings(backend, tool as ToolName)[field]}`).join(", "), "info");
+            ctx.ui.notify(Object.keys(TOOL_KEYS).map((tool) => `${tool}: ${toolSettings(backend, tool as ToolName)[field] || "Not configured"}`).join(", "), "info");
             return;
           }
           const [name, value, ...extra] = input.split(/\s+/);
@@ -1043,8 +1255,8 @@ export default function (pi: ExtensionAPI) {
           const tool = name as ToolName;
           let update: Partial<ToolSettings>;
           if (field === "model" && (isModelId(value) || value === "default")) {
-            const defaultModel = backend === "vertex" ? vertexDefaults[TOOL_KEYS[tool]] : developerDefaults[tool].model;
-            const model = value === "default" ? defaultModel : value;
+            // "default" removes the saved override; only an explicit environment model can remain.
+            const model = value === "default" ? "" : value;
             update = /^gemini-2\.5(?:-|$)/.test(model) ? { model, thinking: "default" } : { model };
           } else if (field === "thinking" && isThinkingLevel(value)) {
             if (value !== "default" && /^gemini-2\.5(?:-|$)/.test(toolSettings(backend, tool).model)) {
@@ -1056,7 +1268,7 @@ export default function (pi: ExtensionAPI) {
           }
           saveToolSettings(backend, { [tool]: update });
           const setting = toolSettings(backend, tool);
-          ctx.ui.notify(`${tool}: ${setting[field]}. Saved for future Pi sessions; effective on the next call.`, "info");
+          ctx.ui.notify(`${tool}: ${setting[field] || "Not configured"}. Saved for future Pi sessions; effective on the next call.`, "info");
         } catch (err) {
           ctx.ui.notify(`Search setting not saved: ${err instanceof Error ? err.message : String(err)}`, "error");
         }
@@ -1065,7 +1277,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.registerCommand("search-pricing", {
-    description: "Show or set the Vertex Gemini Search pricing tier: flex or standard.",
+    description: "Show or set the Google Cloud search pricing tier: flex or standard.",
     handler: async (args, ctx) => {
       const choice = args.trim().toLowerCase();
       if (activeBackend !== "vertex") {
