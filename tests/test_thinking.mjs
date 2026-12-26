@@ -13,7 +13,7 @@ let moduleId = 0;
 
 async function load(directory, managed = () => undefined) {
   const code = source
-    .replace(/^import \{ getAgentDir,.*\} from "@earendil-works\/pi-coding-agent";$/m, `const getAgentDir = () => ${JSON.stringify(directory)};`)
+    .replace(/^import \{ getAgentDir,.*\} from "@earendil-works\/pi-coding-agent";$/m, `const getAgentDir = () => ${JSON.stringify(directory)}; class BorderedLoader { controller = new AbortController(); signal = this.controller.signal; cancel() { this.controller.abort(); this.onAbort(); } }`)
     .replace('"./model-policy.ts"', JSON.stringify(new URL('../extensions/model-policy.ts', import.meta.url).href))
     .replace('"./gemini-developer.ts"', JSON.stringify(new URL('../extensions/gemini-developer.ts', import.meta.url).href))
     .replace('import { Text } from "@earendil-works/pi-tui";', 'const Text = class {};')
@@ -98,6 +98,33 @@ test("unconfigured tools make no requests; explicit environment models survive r
         if (previous[index] === undefined) delete process.env[name];
         else process.env[name] = previous[index];
       });
+    }
+  });
+});
+
+test("reset uses the effective environment model and only clears incompatible thinking", async () => {
+  await fixture(async ({ directory, requests }) => {
+    const saved = process.env.GEMINI_MODEL_SHORT;
+    try {
+      process.env.GEMINI_MODEL_SHORT = "gemini-4-carbon";
+      const app = await load(directory);
+      for (const [level, expected] of [["xhigh","default"], ["high","high"]]) {
+        await app.command("web_search gemini-4-neon", "search-model");
+        await app.command("web_search " + level);
+        assert.equal((await app.execute("web_search")).details.thinkingLevel, level);
+        await app.command("web_search default", "search-model");
+        for (const instance of [app, await load(directory)]) {
+          const result = await instance.execute("web_search");
+          assert.equal(result.details.model, "gemini-4-carbon");
+          assert.equal(result.details.thinkingLevel, expected);
+          assert.equal(requests.at(-1).generationConfig.thinkingConfig?.thinkingLevel, expected === "default" ? undefined : "HIGH");
+        }
+      }
+      await app.command("web_search xhigh");
+      assert.equal(app.notifications.at(-1).level, "error");
+    } finally {
+      if (saved === undefined) delete process.env.GEMINI_MODEL_SHORT;
+      else process.env.GEMINI_MODEL_SHORT = saved;
     }
   });
 });
@@ -202,7 +229,7 @@ test("Developer paid key is only used once on timeout, never on quota, cancellat
     process.env.GEMINI_API_KEY = "primary";
     writeFileSync(join(directory, "gemini-search-timeout.key"), "paid\n", { mode: 0o600 });
     const app = await load(directory);
-    await app.command("web_search gemini-test", "search-model");
+    await app.command("web_search gemini-3.8-flash", "search-model");
     for (const scenario of [200, 408, 504, 429, "timeout", "paid failure", "cancel"]) {
       const keys = [];
       globalThis.fetch = async (_, options) => {
@@ -218,13 +245,70 @@ test("Developer paid key is only used once on timeout, never on quota, cancellat
       };
       const controller = new AbortController();
       const result = await app.execute("web_search", controller.signal).catch(() => undefined);
+      if (scenario === 200) assert.equal(result.details.paidFallback, false);
       if (scenario === 429) assert.deepEqual(keys, Array(4).fill("primary"));
       else if (scenario === 200 || scenario === "cancel") assert.deepEqual(keys, ["primary"]);
       else {
         assert.deepEqual(keys, ["primary", "paid"]);
-        if (scenario !== "paid failure") assert.match(result.content[0].text, /paid timeout fallback/);
+        if (scenario !== "paid failure") {
+          assert.match(result.content[0].text, /paid timeout fallback/);
+          assert.equal(result.details.paidFallback, true);
+        }
       }
     }
+  });
+});
+
+test("paid fallback shows per-tool deadlines and never opens a connection on setup entry", async t => {
+  await fixture(async ({directory, configPath, network}) => {
+    rmSync(configPath);
+    process.env.GEMINI_API_KEY = "primary";
+    writeFileSync(join(directory, "gemini-search-timeout.key"), "paid");
+    const app = await load(directory);
+    const tools = ["web_search", "web_research", "web_fetch"];
+    for (const tool of tools) await app.command(tool + " gemini-4-neon", "search-model");
+    await app.command("", "search-setup", {hasUI:true, ui:{select:async (_, options) => {
+      assert.match(options.join(" "), /Paid fallback +Search 30s · Research 120s · Fetch 60s/);
+      assert.doesNotMatch(options.join(" "), /primary|paid$/);
+    }}});
+    assert.equal(network.length, 0);
+    const deadlines = t.mock.method(AbortSignal, "timeout");
+    for (const tool of tools) await app.execute(tool);
+    assert.deepEqual(deadlines.mock.calls.map(c => c.arguments[0]).filter(ms => ms >= 30000), [30000,120000,60000]);
+    const old = process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS;
+    try {
+      process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS = "150";
+      await app.execute("web_research");
+      assert.equal(deadlines.mock.calls.at(-1).arguments[0], 150000);
+      process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS = "0";
+      assert.match((await app.execute("web_research")).content[0].text, /between 1 and 260/);
+    } finally {
+      if (old === undefined) delete process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS;
+      else process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS = old;
+    }
+  });
+});
+
+test("cancelling TUI catalog discovery aborts transport without editing settings", async () => {
+  await fixture(async ({app, configPath, original}) => {
+    let signal, loader;
+    globalThis.fetch = (_, opts) => new Promise((_, reject) => {
+      signal = opts.signal;
+      signal.addEventListener("abort", () => reject(signal.reason));
+      loader.cancel();
+    });
+    let screens = 0;
+    await app.command("", "search-setup", {hasUI:true, mode:"tui", ui:{
+      select: async (title, items) => {
+        assert.match(title, /Web Search Settings/);
+        if (++screens === 1) return items.find(item => item.startsWith("Web Search"));
+      },
+      custom: build => new Promise(resolve => { loader = build({}, {}, {}, resolve); }),
+      notify: msg => assert.fail(msg),
+    }});
+    assert.equal(screens, 2);
+    assert.ok(signal.aborted);
+    assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
   });
 });
 
@@ -301,7 +385,7 @@ test("legacy models stay saved until explicit bulk selection; cancel and reset a
       await app.command("", "search-setup", { hasUI: true, ui: {
         select: async (_, options) => {
           assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), previous);
-          if (first) assert.match(options.join("\n"), /gemini-2.5-flash-lite.*not listed/);
+          if (first) assert.match(options.join("\n"), /gemini-2.5-flash-lite.*replace model/);
           first = false;
           const step = steps.shift();
           return step && options.find(option => option.startsWith(step));
@@ -342,7 +426,7 @@ test("switching to the Developer API clears prior Cloud failures and never sends
       },
       notify: msg => assert.fail(msg),
     }});
-    assert.match(titles[0], /Cloud failure/);
+    assert.doesNotMatch(titles[0], /Cloud failure/);
     assert.match(titles[1], /Connection failed.*Google Cloud.*\n\nCloud failure/);
     assert.doesNotMatch(titles.slice(2).join(" "), /Cloud failure/);
     assert.match(titles.at(-2), /Gemini Developer API: Catalog reachable/);
@@ -409,7 +493,7 @@ test("Vertex setup rechecks all tools in the draft region and fails closed on an
   await fixture(async ({app, configPath, original}) => {
     const hosts = [];
     const errors = [];
-    const steps = ["Location", "Done", undefined];
+    const steps = ["Location", "Test connection", "Back to settings", "Done", undefined];
     globalThis.fetch = async (input, options) => {
       const url = new URL(input);
       assert.equal(options.redirect, "error");
@@ -429,7 +513,7 @@ test("Vertex setup rechecks all tools in the draft region and fails closed on an
       input: async () => "us",
       notify: (message, level) => { if (level === "error") errors.push(message); },
     }});
-    assert.deepEqual(hosts, ["aiplatform.eu.rep.googleapis.com", "aiplatform.us.rep.googleapis.com", "aiplatform.us.rep.googleapis.com"]);
+    assert.deepEqual(hosts, ["aiplatform.us.rep.googleapis.com", "aiplatform.us.rep.googleapis.com"]);
     assert.match(errors[0], /not available in us/);
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
   });

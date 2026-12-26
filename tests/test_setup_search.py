@@ -17,8 +17,8 @@ class SetupSearchTest(unittest.TestCase):
         live = os.environ.get("PI_VERTEX_TEST_LIVE") == "1"
         project = os.environ["VERTEX_PROJECT_ID"] if live else "sample-project"
         region = os.environ.get("VERTEX_REGION", "eu") if live else "us-central1"
-        model = "gemini-3.1-flash-lite"
-        big = "gemini-3.5-flash"
+        model = "gemini-3.8-flash"
+        big = "gemini-4-neon"
         with tempfile.TemporaryDirectory() as agent_dir:
             env = os.environ | {
                 "PI_CODING_AGENT_DIR": agent_dir,

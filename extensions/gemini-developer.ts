@@ -22,9 +22,10 @@ export function resolveDeveloperKey(agentDir: string): string {
   throw new Error("Gemini API key not found. Set GEMINI_API_KEY or add a gemini key to Pi's auth.json.");
 }
 
-export async function listDeveloperModels(agentDir: string): Promise<string[]> {
+export async function listDeveloperModels(agentDir: string, cancel?: AbortSignal): Promise<string[]> {
   const headers = { "X-Goog-Api-Key": resolveDeveloperKey(agentDir) };
-  const signal = AbortSignal.timeout(10_000);
+  const deadline = AbortSignal.timeout(10_000);
+  const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
   const names = new Set<string>();
   let pageToken: string | undefined;
   do {
