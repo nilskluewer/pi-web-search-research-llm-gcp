@@ -39,6 +39,8 @@ Enter these slash commands in Pi, not in your shell:
 
 The picker ranks stable numbered models by descending version, then previews and rolling aliases. Google does not consistently publish release dates in its catalogs. Connection results belong to the selected backend and clear when you switch targets.
 
+**Test capabilities** asks before sending fixed prompts. It tests text and the selected tools once per distinct model at standard pricing. The test never uses the fallback key. A search needs grounding metadata and a fetch needs a successful URL retrieval to count as verified. A missing result is not proof of a quota restriction. Developer API requests stop on HTTP 429. Check [AI Studio limits](https://aistudio.google.com/rate-limit) and [grounding pricing](https://aistudio.google.com/docs/pricing). Free text generation does not imply free Google Search access.
+
 Setup opens without a network request. Choosing a model or testing the connection checks saved models against the live catalog. Press Esc to cancel discovery in the terminal. **Not listed** is a warning, not an automatic replacement. Select the affected tool to choose another model. **Test connection** refreshes the catalog without generating content. A separate results screen shows the backend, connection status and catalog listing for each tool. Press Enter or Esc to return without saving. A listing does not guarantee quota, billing eligibility, grounding or thinking-level support. Google Cloud checks edited models with `countTokens` before saving, or all configured models when changing project, region or switching to Google Cloud in setup. No automatic switch to `global`.
 
 ## Tools

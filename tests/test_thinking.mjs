@@ -224,6 +224,49 @@ test("unified search keeps backend credentials, requests, and settings isolated"
   });
 });
 
+test("capability checks require consent, deduplicate models and verify grounding separately", async () => {
+  await fixture(async ({directory, configPath}) => {
+    rmSync(configPath);
+    process.env.GEMINI_API_KEY = "primary";
+    writeFileSync(join(directory, "gemini-search-timeout.key"), "paid");
+    const app = await load(directory);
+    for (const tool of ["web_search", "web_research", "web_fetch"]) await app.command(tool + " gemini-4-neon", "search-model");
+    const requests = [];
+    globalThis.fetch = async (_, options) => {
+      requests.push(options.headers["X-Goog-Api-Key"]);
+      const tool = JSON.parse(options.body).tools?.[0];
+      if (tool?.google_search) return Response.json({error:{details:[{violations:[{quotaMetric:"google_search"}]}]}}, {status:429});
+      return Response.json({candidates:[{content:{parts:[{text:"ok"}]}}]});
+    };
+    for (const allow of [false, true]) {
+      const steps = ["Test capabilities", ...(allow ? ["Back"] : []), undefined];
+      const titles = [];
+      await app.command("", "search-setup", {hasUI:true, ui:{
+        select:async(title,items) => { titles.push(title); const step = steps.shift(); return step && items.find(x => x.startsWith(step)); },
+        confirm:async () => allow, notify: msg => assert.fail(msg),
+      }});
+      if (!allow) assert.equal(requests.length, 0);
+      else {
+        assert.match(titles[1], /Text: Verified/);
+        assert.match(titles[1], /Google Search: Restricted.*grounding quota/);
+        assert.match(titles[1], /URL Context: Unverified/);
+        assert.deepEqual(requests, ["primary","primary","primary"]);
+      }
+    }
+  });
+});
+
+test("empty or thought-only responses never produce a successful answer", async () => {
+  await fixture(async ({app}) => {
+    globalThis.fetch = async () => Response.json({candidates:[{finishReason:"SAFETY",content:{parts:[{thought:true,text:"private"}]}}]});
+    for (const tool of ["web_search","web_research","web_fetch"]) {
+      const result = await app.execute(tool);
+      assert.match(result.content[0].text, /no text.*SAFETY/);
+      assert.doesNotMatch(result.content[0].text, /private/);
+    }
+  });
+});
+
 test("Developer paid key is only used once on timeout, never on quota, cancellation or success", async () => {
   await fixture(async ({ directory, configPath }) => {
     rmSync(configPath);
@@ -247,7 +290,7 @@ test("Developer paid key is only used once on timeout, never on quota, cancellat
       const controller = new AbortController();
       const result = await app.execute("web_search", controller.signal).catch(() => undefined);
       if (scenario === 200) assert.equal(result.details.paidFallback, false);
-      if (scenario === 429) assert.deepEqual(keys, Array(4).fill("primary"));
+      if (scenario === 429) assert.deepEqual(keys, ["primary"]);
       else if (scenario === 200 || scenario === "cancel") assert.deepEqual(keys, ["primary"]);
       else {
         assert.deepEqual(keys, ["primary", "paid"]);

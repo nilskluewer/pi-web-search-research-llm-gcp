@@ -310,8 +310,9 @@ interface UrlContextMetadata {
 }
 
 interface GeminiResponse {
+  promptFeedback?: { blockReason?: string };
   candidates?: Array<{
-    content?: { parts?: Array<{ text?: string }> };
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
     finishReason?: string;
     finish_reason?: string;
     groundingMetadata?: {
@@ -535,6 +536,51 @@ interface RunOptions {
   detail: "short" | "long" | "fetch";
 }
 
+function answerText(data: GeminiResponse) {
+  return data.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text ?? "").join("\n").trim();
+}
+
+async function quotaHint(response: Response, search: boolean) {
+  const data = await response.json().catch(() => undefined) as {
+    error?: { details?: { violations?: { quotaMetric?: string; quotaId?: string }[] }[] }
+  } | undefined;
+  const violations = data?.error?.details?.flatMap(d => d.violations ?? []) ?? [];
+  const metrics = violations.map(v => `${v.quotaMetric} ${v.quotaId}`).join(" ");
+  const limit = /grounding|google.?search/i.test(metrics) ? "Google Search grounding quota reached."
+    : /token/i.test(metrics) ? "Model token quota reached."
+    : /generate.?content/i.test(metrics) ? "Model request quota reached."
+    : "Quota or rate limit reached. Google did not identify the limit.";
+  return limit + (search ? " Free text access does not guarantee Google Search grounding." : "") +
+    " Check https://aistudio.google.com/rate-limit.";
+}
+
+type Probe = "Text" | "Google Search" | "URL Context";
+
+async function probeModel(backend: Backend, model: string, probe: Probe, request: CloudRequest, headers: Record<string, string>) {
+  const prompt = probe === "Text" ? "Reply with OK."
+    : probe === "Google Search" ? "Use Google Search to find the title of RFC 9110. Return only the title."
+    : "Use URL Context to read https://www.rfc-editor.org/rfc/rfc9110.html and return only the title.";
+  const tools = probe === "Text" ? undefined : probe === "Google Search" ? [{ google_search: {} }] : [{ url_context: {} }];
+  const response = await request(backend === "vertex" ? vertexEndpoint(model) : developerEndpoint(model), {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
+    headers: { ...headers, "Content-Type": "application/json", "Accept-Encoding": "identity" },
+    body: JSON.stringify({ contents: [{role:"user", parts:[{text:prompt}]}], tools, generationConfig:{maxOutputTokens:1024} }),
+  });
+  if (!response.ok) {
+    if (response.status === 429 && backend === "developer") return "Restricted (429). " + await quotaHint(response, probe === "Google Search");
+    return ( [401,403,429].includes(response.status) ? "Restricted" : "Failed") + ` (HTTP ${response.status})`;
+  }
+  const data = await response.json() as GeminiResponse;
+  if (!answerText(data)) return "Unverified: no text";
+  const candidate = data.candidates?.[0];
+  if (probe === "Google Search" && !candidate?.groundingMetadata?.webSearchQueries?.length &&
+      !candidate?.groundingMetadata?.groundingChunks?.some(chunk => chunk.web?.uri)) return "Unverified: no search evidence";
+  const context = candidate?.urlContextMetadata ?? candidate?.url_context_metadata ?? data.urlContextMetadata ?? data.url_context_metadata;
+  if (probe === "URL Context" && !(context?.urlMetadata ?? context?.url_metadata)?.some(entry =>
+    (entry.urlRetrievalStatus ?? entry.url_retrieval_status) === "URL_RETRIEVAL_STATUS_SUCCESS")) return "Unverified: no successful retrieval";
+  return "Verified";
+}
+
 function timeoutKey(primary: string) {
   try {
     const key = readFileSync(join(AGENT_DIR, "gemini-search-timeout.key"), "utf8").trim();
@@ -753,6 +799,9 @@ async function runGemini(
         }
         // Include stalls after the response headers in the primary timeout.
         if (fallbackKey && res.ok) primaryData = await res.json() as GeminiResponse;
+        // Developer quotas include features with no free allowance. Don't retry a
+        // rejected request or send it to a paid project.
+        if (backend === "developer" && res.status === 429) return res;
         if (res.ok || !RETRYABLE_STATUS.has(res.status)) return res;
         lastResponse = res;
         lastError = undefined;
@@ -809,8 +858,8 @@ async function runGemini(
 
   if (!response.ok) {
     const status = response.status;
-    const hint = status === 429 ? (backend === "developer" && detail !== "fetch"
-      ? "Check model and Google Search grounding limits at https://aistudio.google.com/rate-limit."
+    const hint = status === 429 ? (backend === "developer"
+      ? await quotaHint(response, detail !== "fetch")
       : "Quota or rate limit reached. Check usage and billing or retry later.")
       : status === 404 ? `${model} or its endpoint is unavailable. Choose another model in /search-setup.`
       : status === 401 || status === 403 ? "Check credentials and project permissions in /search-setup."
@@ -826,9 +875,7 @@ async function runGemini(
   }
 
   const candidate = data.candidates?.[0];
-  const answer =
-    candidate?.content?.parts?.map((p) => p.text ?? "").join("\n").trim() ??
-    "(no answer returned)";
+  const answer = answerText(data);
   const finishReason = candidate?.finishReason ?? candidate?.finish_reason;
   const truncated = finishReason === "MAX_TOKENS";
 
@@ -854,6 +901,11 @@ async function runGemini(
     throw new Error(`Gemini URL Context could not retrieve the webpage. ${failed}`);
   }
 
+  if (!answer) {
+    const reason = data.promptFeedback?.blockReason ?? finishReason ?? "no content";
+    throw new Error(`${providerName} returned no text for ${tool} (${reason}). ` +
+      (detail === "fetch" ? "Try a shorter public page or another fetch model." : "Try another query or model."));
+  }
   const chunks = candidate?.groundingMetadata?.groundingChunks ?? [];
   const rawUrls =
     detail === "fetch"
@@ -1159,8 +1211,8 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
         : !isSearchCandidate(setting.model) ? " — replace model" : "";
       row(TOOL_LABELS[tool], setting.model ? `${setting.model} · ${setting.thinking}${issue}` : "Not configured");
     }
-    const choice = await ctx.ui.select(`Web Search Settings — Changes save immediately · Esc closes${connection ? `\n${label}: ${connection}` : ""}`, [
-      ...rows.keys(), configureAll, "Test connection", "Done",
+    const choice = await ctx.ui.select(`Web Search Settings — Changes save immediately · Esc closes${vertex ? "" : "\nFree text access does not guarantee Google Search grounding."}${connection ? `\n${label}: ${connection}` : ""}`, [
+      ...rows.keys(), configureAll, "Test connection", "Test capabilities", "Done",
     ]);
     if (!choice || choice === "Done") return;
     const action = rows.get(choice) ?? choice;
@@ -1206,6 +1258,31 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
         if (!value) continue;
         if (!/^[a-z][a-z0-9-]*$/.test(value)) throw new Error("Enter a valid Google Cloud region.");
         location = value;
+      } else if (action === "Test capabilities") {
+        const plan = new Map<string, Set<Probe>>();
+        for (const tool of tools) {
+          const {model} = draft(tool);
+          if (!model) continue;
+          const probes = plan.get(model) ?? new Set<Probe>(["Text"]);
+          probes.add(tool === "web_fetch" ? "URL Context" : "Google Search");
+          plan.set(model, probes);
+        }
+        if (!plan.size) throw new Error("Select at least one model first.");
+        const summary = [...plan].map(([model, probes]) => model + ": " + [...probes].join(", "));
+        if (!await ctx.ui.confirm("Test capabilities on " + label + "?", [
+          ...summary, "One standard request per listed test. Charges may apply. No retries or fallback key.",
+        ].join("\n"))) continue;
+        const request = vertex ? await cloudRequest(project, location, managed) : fetch;
+        const headers: Record<string,string> = vertex ? {} : { "X-Goog-Api-Key": resolveDeveloperKey(AGENT_DIR) };
+        const results: string[] = [];
+        for (const [model, probes] of plan) {
+          for (const probe of probes) {
+            const status = await probeModel(backend, model, probe, request, headers).catch(() => "Unverified: request failed or timed out");
+            results.push(`${model} · ${probe}: ${status}`);
+          }
+        }
+        await ctx.ui.select([label, ...results].join("\n"), ["Back to settings"]);
+        continue;
       } else if (action === "Test connection") {
         listed = undefined;
         const available = await catalog();
@@ -1219,7 +1296,7 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
           return `${TOOL_LABELS[tool].padEnd(14)}${status}${model ? ` · ${model}` : ""}`;
         });
         await ctx.ui.select([
-          "✓ Connection successful",
+          "Connection successful (catalog only, inference not tested)",
           `${label}: Catalog reachable`,
           "",
           ...results,
