@@ -7,8 +7,8 @@ export default function () {
     }
     if (url.pathname === "/v1beta1/publishers/google/models") {
       return Response.json({ publisherModels: [
-        { name: "publishers/google/models/gemini-3.1-flash-lite" },
-        { name: "publishers/google/models/gemini-3.5-flash" },
+        { name: "publishers/google/models/gemini-3.8-flash" },
+        { name: "publishers/google/models/gemini-4-neon" },
       ] });
     }
     if (url.pathname.endsWith(":countTokens")) return Response.json({ totalTokens: 1 });

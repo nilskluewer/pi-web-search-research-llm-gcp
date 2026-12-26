@@ -1,4 +1,4 @@
-# pi-web-search-research-llm-gcp
+# Gemini Web Search & Research for Pi
 
 [![npm version](https://img.shields.io/npm/v/pi-web-search-research-llm-gcp?style=for-the-badge)](https://www.npmjs.com/package/pi-web-search-research-llm-gcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
@@ -7,13 +7,15 @@ Web search, research, and direct URL fetching for the [Pi coding agent](https://
 
 ## Setup
 
-Install with `pi install npm:pi-web-search-research-llm-gcp`, then run `/setup-search` in Pi. Despite the historical name, the package supports both the Gemini Developer API and Vertex AI.
+Install with `pi install npm:pi-web-search-research-llm-gcp`, then run `/search-setup` in Pi. Despite the historical name, the package supports both the Gemini Developer API and Vertex AI. It is independent of `@nilskluewer/pi-gcp-agent-platform` and `@nilskluewer/pi-gemini-developer-api`. You do not need either model package to search.
 
 **Gemini Developer API:** Create a key in [Google AI Studio](https://aistudio.google.com/api-keys). Set `GEMINI_API_KEY` before starting Pi, or use Pi's Gemini key entry (`gemini.key` in the agent directory's `auth.json`). The environment variable takes precedence. Select **Gemini Developer API** in setup. No `gcloud` needed.
 
-**For Free Tier:** Create or select a project that [AI Studio marks Free Tier](https://aistudio.google.com/projects), and create the key in that project. A second key on a paid project is still paid. Check [Gemini pricing](https://aistudio.google.com/docs/pricing) for your model **and** Google Search grounding or URL Context. The model picker shows the API catalog, not your project's entitlements. Developer API requests use Standard only; **Standard does not mean free**. Defaults are Gemini 2.5 Flash-Lite for search and fetch and Gemini 2.5 Flash for research, with model-default thinking. Check current availability and pricing before relying on any model for free usage.
+**For Free Tier:** Create or select a project that [AI Studio marks Free Tier](https://aistudio.google.com/projects), and create the key in that project. A second key on a paid project is still paid. Check [Gemini pricing](https://aistudio.google.com/docs/pricing) for your model **and** Google Search grounding or URL Context. The model picker shows the API catalog, not your project's entitlements. Developer API requests use Standard only; **Standard does not mean free**. Text inference and Search grounding may have different eligibility. `web_fetch` uses URL Context, not Search. Setup excludes Gemini 1.x and 2.x, known specialized models and entries explicitly marked retired from new choices; existing saved values stay in place. Check current availability and pricing before relying on any model for free usage.
 
-**Google Cloud / Vertex AI:** Enable Vertex AI in the Google Cloud project, authenticate with `gcloud auth login`, and select **Google Cloud / Vertex AI** in setup. Enter your project ID and region (default: `eu`). See [Vertex AI authentication](#vertex-ai-authentication) for access tokens and service accounts.
+**Optional paid timeout fallback (Developer API only):** Store a separate raw key in `gemini-search-timeout.key` in Pi's agent directory, readable only by you (`chmod 600`). With a distinct fallback key, each primary attempt gets 30 seconds for search, 120 seconds for research and 60 seconds for fetch. Override these with `GEMINI_WEB_SEARCH_TIMEOUT_SECONDS`, `GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS` and `GEMINI_WEB_FETCH_TIMEOUT_SECONDS`. Use whole seconds between 1 and the normal timeout for that tool, respectively 60, 260 and 180. Setup shows the active deadlines. On timeout or HTTP 408/504, the extension sends the same request once to the fallback project, which can incur charges. Results label this as a paid timeout fallback and set `details.paidFallback` to `true`. A client timeout does not guarantee that Google stopped the original request. Cancellation, quota errors (429), and other errors do not trigger it. Delete the file to disable fallback. This does not affect other extensions.
+
+**Google Cloud / Vertex AI:** Select **Google Cloud** in setup. Choose **Authentication → Use /gcp-setup** to reuse a managed connection, or use standalone credentials and enter your project ID and region (default: `eu`). See [Vertex AI authentication](#vertex-ai-authentication) for access tokens and service accounts.
 
 ## Commands
 
@@ -21,7 +23,7 @@ Enter these slash commands in Pi, not in your shell:
 
 | Command | Action | Saved across sessions? |
 | --- | --- | --- |
-| `/setup-search` | Select a backend and choose each tool's model and thinking level. Interactive only. | Yes |
+| `/search-setup` or `/setup-search` | Open Web Search Settings, edit a tool or test the connection. Interactive only. | Yes |
 | `/search-backend [developer\|vertex\|status]` | Show or explicitly switch the active backend. | Yes |
 | `/search-model [status]` / `/search-model <tool> <model\|default>` | Show or set models for the active backend. | Yes |
 | `/search-thinking [status]` / `/search-thinking <tool> <level>` | Show or set thinking for the active backend. | Yes |
@@ -29,9 +31,15 @@ Enter these slash commands in Pi, not in your shell:
 
 ### Setup flow
 
-`/setup-search` starts with a backend selector. Vertex AI also asks for the project and region; leave either blank to keep its current value. Then pick a model and thinking level for `web_search`, `web_research`, and `web_fetch`. The model picker includes the live catalog, **Keep …**, and a manual entry option. Vertex checks newly selected models with `countTokens`; neither backend runs a test generation during setup.
+**Upgrade from 0.x:** Neither backend supplies a model automatically. Saved model IDs (including Gemini 2.5), explicit thinking levels and Google Cloud environment settings remain in effect. If a tool relied on an implicit model, it now prompts you to run `/search-setup` before making any request.
 
-Cancel at any prompt to keep the current configuration. After completing setup, changes take effect without a restart.
+1. Choose a backend. Google Cloud also requires a project and location; the Developer API only needs an API key.
+2. Select **Use one model for all tools** to set all three model IDs, or choose individual tools to configure only the ones you need. The bulk action keeps per-tool thinking levels unless the new model does not support a level. In that case the tool uses `default`.
+3. Review the draft. **Done** saves the selected backend's edits. Esc in a field cancels that edit; Esc in the overview discards the draft.
+
+The picker ranks stable numbered models by descending version, then previews and rolling aliases. Google does not consistently publish release dates in its catalogs. Connection results belong to the selected backend and clear when you switch targets.
+
+Setup opens without a network request. Choosing a model or testing the connection checks saved models against the live catalog. Press Esc to cancel discovery in the terminal. **Not listed** is a warning, not an automatic replacement. Select the affected tool to choose another model. **Test connection** refreshes the catalog without generating content. A separate results screen shows the backend, connection status and catalog listing for each tool. Press Enter or Esc to return without saving. A listing does not guarantee quota, billing eligibility, grounding or thinking-level support. Google Cloud checks edited models with `countTokens` before saving, or all configured models when changing project, region or switching to Google Cloud in setup. No automatic switch to `global`.
 
 ## Tools
 
@@ -70,7 +78,7 @@ The result is model-generated Markdown, not a byte-for-byte copy of the original
 
 ## Configuration
 
-Pi stores the selected backend in `web-search-research.json` in its agent directory. Existing `gemini-search.json` (Developer API) and `vertex-gemini-search.json` (Vertex AI) settings are reused, not overwritten by installation. If only one previous configuration is present it is used; if both are present and no backend has been selected, run `/setup-search` or `/search-backend` to choose one explicitly.
+Pi stores the selected backend in `web-search-research.json` in its agent directory. Existing `gemini-search.json` (Developer API) and `vertex-gemini-search.json` (Vertex AI) settings are reused, not overwritten by installation. A saved backend takes precedence. A Gemini key alone selects Developer API; a Vertex project alone selects Vertex. If both backends are detected without a saved selection, run `/setup-search` or `/search-backend` to choose one explicitly.
 
 Saved Vertex project, region, and model values take precedence over these environment variables:
 
@@ -78,9 +86,9 @@ Saved Vertex project, region, and model values take precedence over these enviro
 | --- | --- | --- |
 | `VERTEX_PROJECT_ID` | Google Cloud project with Vertex AI enabled. | Required unless saved by setup |
 | `VERTEX_REGION` | Vertex AI location. | `eu` |
-| `GEMINI_MODEL_SHORT` | Model for `web_search`. | `gemini-3.8-flash` |
-| `GEMINI_MODEL_LONG` | Model for `web_research`. | `gemini-4-argon` |
-| `GEMINI_MODEL_FETCH` | Model for `web_fetch`. | `gemini-3.5-flash-lite` |
+| `GEMINI_MODEL_SHORT` | Model for `web_search`. | None |
+| `GEMINI_MODEL_LONG` | Model for `web_research`. | None |
+| `GEMINI_MODEL_FETCH` | Model for `web_fetch`. | None |
 | `VERTEX_ACCESS_TOKEN` | Explicit access token; overrides gcloud authentication. | Unset |
 | `VERTEX_IMPERSONATE_SERVICE_ACCOUNT` | Service account email for gcloud token impersonation. | Unset |
 
@@ -90,26 +98,22 @@ Use `/setup-search` to choose a model and thinking level independently for all t
 
 ```text
 /search-thinking web_search medium
-/search-thinking web_research medium
-/search-thinking web_fetch low
+/search-thinking web_research xhigh
+/search-thinking web_fetch minimal
 /search-thinking status
 ```
 
-Accepted levels: `minimal`, `low`, `medium`, `high`, and `default`. `default` omits `thinkingConfig` and lets the model choose; it does **not** disable thinking. Gemini 2.5 models use `default` here because they do not accept `thinkingLevel`.
+Accepted levels: `minimal`, `low`, `medium`, `high`, `xhigh`, and `default`. `default` omits `thinkingConfig` and lets the model choose; it does **not** disable thinking. Gemini 2.5 models use `default` here because they do not accept `thinkingLevel`.
 
-Vertex AI defaults:
-
-| Tool | Model | Thinking |
-| --- | --- | --- |
-| `web_search` | `gemini-3.8-flash` | `medium` |
-| `web_research` | `gemini-4-argon` | `medium` |
-| `web_fetch` | `gemini-3.5-flash-lite` | `low` |
+New selections use `default` thinking unless you choose another level. `/search-model <tool> default` removes the saved model override. If the restored model does not support the previous thinking level, the tool uses `default` thinking. The reset restores the corresponding Google Cloud environment model if set; otherwise the tool becomes unconfigured.
 
 Changes apply to the next tool call without a restart. Each result includes its configured `thinkingLevel`. Supported levels depend on the model; use `default` if the backend rejects the override. Lower thinking may reduce latency, but does not limit web search or page retrieval time.
 
 ### Vertex AI authentication
 
-Authentication follows this order:
+**Managed (optional):** Install or update `@nilskluewer/pi-gcp-agent-platform` (1.0.0 or later), run `/reload`, then configure `/gcp-setup`. In `/search-setup`, choose **Google Cloud → Authentication → Use /gcp-setup**, review the project and location, select search models, then choose **Done**. The GCP package handles Application Default Credentials (ADC), a service account JSON key, or service account impersonation. No token or key is copied into search settings. A missing integration or changed project/location stops search until you reselect the managed target or choose Standalone. Changing credentials for the same target in `/gcp-setup` applies to managed search as well.
+
+**Standalone (default):** No companion package required. If Pi cannot find `gcloud`, install the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install), check `gcloud --version` and restart Pi from that terminal. If the login expires, run `gcloud auth login`, then **Test connection**. Authentication follows this order:
 
 1. If `VERTEX_ACCESS_TOKEN` is set, use that token. This bypasses gcloud and the service-account environment variable.
 2. Otherwise, run `gcloud auth print-access-token`. If `VERTEX_IMPERSONATE_SERVICE_ACCOUNT` is set, add `--impersonate-service-account` to that command.
@@ -133,7 +137,7 @@ export VERTEX_IMPERSONATE_SERVICE_ACCOUNT="your-service-account@your-project.iam
 
 Your logged-in user needs `roles/iam.serviceAccountTokenCreator` on the service account. The service account itself needs Vertex AI access and `serviceusage.services.use` on the selected project; your user's admin permissions do not carry over to the service account. Common predefined roles are `roles/aiplatform.user` and `roles/serviceusage.serviceUsageConsumer`. The IAM Service Account Credentials API must be enabled for impersonation.
 
-Both paths require Vertex AI to be enabled, billing to be configured, and the selected models to be available in your project and region. Organization restrictions can still block access. This extension uses gcloud CLI credentials, not `gcloud auth application-default login`.
+Both paths require Vertex AI to be enabled, billing to be configured, and the selected models to be available in your project and region. Organization restrictions can still block access. Standalone gcloud login and managed ADC login (`gcloud auth application-default login`) are separate.
 
 Set or unset environment variables before starting Pi. A running Pi process does not inherit later changes from your shell.
 
