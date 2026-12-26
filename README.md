@@ -35,7 +35,7 @@ Enter these slash commands in Pi, not in your shell:
 
 1. Choose a backend. Google Cloud also requires a project and location; the Developer API only needs an API key.
 2. Select **Use one model for all tools** to set all three model IDs, or choose individual tools to configure only the ones you need. The bulk action keeps per-tool thinking levels unless the new model does not support a level. In that case the tool uses `default`.
-3. Review the draft. **Done** saves the selected backend's edits. Esc in a field cancels that edit; Esc in the overview discards the draft.
+3. Each completed selection saves immediately. Esc cancels an unfinished field. Esc or **Done** closes the overview without undoing completed changes.
 
 The picker ranks stable numbered models by descending version, then previews and rolling aliases. Google does not consistently publish release dates in its catalogs. Connection results belong to the selected backend and clear when you switch targets.
 
@@ -111,7 +111,7 @@ Changes apply to the next tool call without a restart. Each result includes its 
 
 ### Vertex AI authentication
 
-**Managed (optional):** Install or update `@nilskluewer/pi-gcp-agent-platform` (1.0.0 or later), run `/reload`, then configure `/gcp-setup`. In `/search-setup`, choose **Google Cloud → Authentication → Use /gcp-setup**, review the project and location, select search models, then choose **Done**. The GCP package handles Application Default Credentials (ADC), a service account JSON key, or service account impersonation. No token or key is copied into search settings. A missing integration or changed project/location stops search until you reselect the managed target or choose Standalone. Changing credentials for the same target in `/gcp-setup` applies to managed search as well.
+**Managed (optional):** Install or update `@nilskluewer/pi-gcp-agent-platform` (1.0.0 or later), run `/reload`, then configure `/gcp-setup`. In `/search-setup`, choose **Google Cloud → Authentication → Use /gcp-setup**, check the project and location before selecting the connection, then select search models. The GCP package handles Application Default Credentials (ADC), a service account JSON key, or service account impersonation. No token or key is copied into search settings. A missing integration or changed project/location stops search until you reselect the managed target or choose Standalone. Changing credentials for the same target in `/gcp-setup` applies to managed search as well.
 
 **Standalone (default):** No companion package required. If Pi cannot find `gcloud`, install the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install), check `gcloud --version` and restart Pi from that terminal. If the login expires, run `gcloud auth login`, then **Test connection**. Authentication follows this order:
 

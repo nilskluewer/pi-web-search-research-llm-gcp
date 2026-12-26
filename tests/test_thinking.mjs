@@ -347,7 +347,7 @@ test("Developer setup displays a paginated catalog, keeps manual entry, and writ
     };
     try {
       const prompts = [];
-      let choices = ["Web Search", "gemini-3.5-flash-lite", "default", undefined];
+      let choices = ["Web Search", "gemini-3.5-flash-lite", undefined, undefined];
       const ctx = {hasUI: true, ui: {
         select: async (title, items) => {
           prompts.push({ title, items });
@@ -367,7 +367,7 @@ test("Developer setup displays a paginated catalog, keeps manual entry, and writ
       assert.throws(() => readFileSync(selectionPath), {code: "ENOENT"});
       assert.match(prompts[0].items.join("\n"), /API Key +Configured/);
       assert.doesNotMatch(prompts[0].items.join("\n"), /Project|Location|developer-key/);
-      choices = ["Test connection", "Back to settings", "Web Search", "gemini-3.5-flash-lite", "default", "Done"];
+      choices = ["Test connection", "Back to settings", "Web Search", "gemini-3.5-flash-lite", "default", undefined];
       await app.command("", "search-setup", ctx);
       assert.ok(prompts.some(p => p.title.includes("Gemini Developer API: Catalog reachable")));
       assert.equal(JSON.parse(readFileSync(developerPath, "utf8")).web_search.model, "gemini-3.5-flash-lite");
@@ -393,11 +393,11 @@ test("legacy models stay saved until explicit bulk selection; cancel and reset a
     globalThis.fetch = async () => Response.json({models: [
       {name: "models/gemini-future", supportedGenerationMethods: ["generateContent"]},
     ]});
-    for (const steps of [["Done"], ["Use one model", "gemini-future", undefined], ["Use one model", "gemini-future", "Done"]]) {
+    for (const steps of [["Done"], ["Use one model", undefined, undefined], ["Use one model", "gemini-future", undefined]]) {
       let first = true;
       await app.command("", "search-setup", { hasUI: true, ui: {
         select: async (_, options) => {
-          assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), previous);
+          if (first) assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), previous);
           if (first) assert.match(options.join("\n"), /gemini-2.5-flash-lite.*replace model/);
           first = false;
           const step = steps.shift();
@@ -462,8 +462,8 @@ test("managed Cloud authentication is opt-in, pins the target and never falls ba
       },
     };
     const app = await load(directory, () => connection);
-    for (const exit of [undefined, "Done"]) {
-      const steps = ["Authentication", "Use /gcp-setup · managed-project/global", exit];
+    for (const approve of [false, true]) {
+      const steps = ["Authentication", approve ? "Use /gcp-setup · managed-project/global" : undefined, undefined];
       await app.command("", "search-setup", {hasUI:true, ui:{
         select: async (_, choices) => {
           const step = steps.shift();
@@ -475,7 +475,7 @@ test("managed Cloud authentication is opt-in, pins the target and never falls ba
         notify: (message, level) => assert.notEqual(level, "error", message),
       }});
       assert.equal(steps.length, 0);
-      if (!exit) assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
+      if (!approve) assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
     }
     assert.equal(calls.filter(url => url.endsWith(":countTokens")).length, 3);
     const reloaded = await load(directory, () => connection);
@@ -506,7 +506,7 @@ test("Vertex setup rechecks all tools in the draft region and fails closed on an
   await fixture(async ({app, configPath, original}) => {
     const hosts = [];
     const errors = [];
-    const steps = ["Location", "Test connection", "Back to settings", "Done", undefined];
+    const steps = ["Location", "Test connection", "Back to settings", "Done"];
     globalThis.fetch = async (input, options) => {
       const url = new URL(input);
       assert.equal(options.redirect, "error");
@@ -520,13 +520,13 @@ test("Vertex setup rechecks all tools in the draft region and fails closed on an
     await app.command("", "search-setup", {hasUI:true, ui:{
       select: async (_, choices) => {
         const step = steps.shift();
-        if (step === "Done") assert.match(choices.join("\n"), /not listed in us/);
+        if (step === "Done") assert.match(choices.join("\n"), /not listed in eu/);
         return step && choices.find(c => c.startsWith(step));
       },
       input: async () => "us",
       notify: (message, level) => { if (level === "error") errors.push(message); },
     }});
-    assert.deepEqual(hosts, ["aiplatform.us.rep.googleapis.com", "aiplatform.us.rep.googleapis.com"]);
+    assert.deepEqual(hosts, ["aiplatform.us.rep.googleapis.com", "aiplatform.eu.rep.googleapis.com"]);
     assert.match(errors[0], /not available in us/);
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), original);
   });

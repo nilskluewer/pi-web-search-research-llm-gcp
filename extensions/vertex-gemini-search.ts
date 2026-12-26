@@ -809,7 +809,9 @@ async function runGemini(
 
   if (!response.ok) {
     const status = response.status;
-    const hint = status === 429 ? "Quota or rate limit reached. Check usage and billing or retry later."
+    const hint = status === 429 ? (backend === "developer" && detail !== "fetch"
+      ? "Check model and Google Search grounding limits at https://aistudio.google.com/rate-limit."
+      : "Quota or rate limit reached. Check usage and billing or retry later.")
       : status === 404 ? `${model} or its endpoint is unavailable. Choose another model in /search-setup.`
       : status === 401 || status === 403 ? "Check credentials and project permissions in /search-setup."
       : status === 400 ? `Check the API key, model and thinking level for ${tool} in /search-setup.`
@@ -1096,9 +1098,8 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
   let project = projectId;
   let location = region;
   let managed = !!saved.managedAuth;
-  const edits: Record<Backend, Partial<Record<ToolName, ToolSettings>>> = { developer: {}, vertex: {} };
   const tools = Object.keys(TOOL_KEYS) as ToolName[];
-  const draft = (tool: ToolName) => edits[backend][tool] ?? toolSettings(backend, tool);
+  const draft = (tool: ToolName) => toolSettings(backend, tool);
   const configureAll = "Use one model for all tools";
   const catalog = async (): Promise<string[] | undefined> => {
     const load = (cancel?: AbortSignal) => {
@@ -1158,15 +1159,18 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
         : !isSearchCandidate(setting.model) ? " — replace model" : "";
       row(TOOL_LABELS[tool], setting.model ? `${setting.model} · ${setting.thinking}${issue}` : "Not configured");
     }
-    const choice = await ctx.ui.select(`Web Search Settings — Done saves the selected backend · Esc cancels${connection ? `\n${label}: ${connection}` : ""}`, [
+    const choice = await ctx.ui.select(`Web Search Settings — Changes save immediately · Esc closes${connection ? `\n${label}: ${connection}` : ""}`, [
       ...rows.keys(), configureAll, "Test connection", "Done",
     ]);
-    if (!choice) return;
+    if (!choice || choice === "Done") return;
     const action = rows.get(choice) ?? choice;
+    const previousBackend = backend;
+    const updates: Partial<Record<ToolName, ToolSettings>> = {};
     try {
       if (action === "Backend") {
         const selected = await ctx.ui.select("Gemini search backend", Object.values(BACKEND_LABELS));
-        if (selected) backend = selected === BACKEND_LABELS.vertex ? "vertex" : "developer";
+        if (!selected) continue;
+        backend = selected === BACKEND_LABELS.vertex ? "vertex" : "developer";
       } else if (action === "API Key") {
         ctx.ui.notify("Set GEMINI_API_KEY before starting Pi or use gemini.key in Pi's auth.json. Check Free Tier eligibility in AI Studio; a key alone does not guarantee free usage.", "info");
       } else if (action === "Paid fallback") {
@@ -1175,7 +1179,7 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
         const useManaged = integration
           ? `Use /gcp-setup · ${integration.project}/${integration.location} · ${integration.authMode}`
           : integration === null ? "Use /gcp-setup · configure project first" : "Use /gcp-setup · install or update GCP package";
-        const choice = await ctx.ui.select("Google Cloud authentication — Done saves the selected project and location", [
+        const choice = await ctx.ui.select("Google Cloud authentication — Selection saves immediately", [
           useManaged, `Standalone · ${standaloneLabel()}`, "Standalone setup help",
         ]);
         if (!choice) continue;
@@ -1220,33 +1224,7 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
           "",
           ...results,
         ].join("\n"), ["Back to settings"]);
-      } else if (action === "Done") {
-        const updates = edits[backend];
-        if (!tools.some(tool => draft(tool).model)) throw new Error("Select at least one model before saving.");
-        if (vertex) {
-          if (!project) throw new Error("Choose Authentication → Use /gcp-setup or enter a Google Cloud project first.");
-          const changedTarget = project !== projectId || location !== region || managed !== !!saved.managedAuth;
-          const toCheck = changedTarget || backend !== activeBackend ? tools.map(draft) : Object.values(updates);
-          if (managed) managedConnection(project, location);
-          if (toCheck.length) {
-            const request = await cloudRequest(project, location, managed);
-            for (const model of new Set(toCheck.map(setting => setting.model).filter(Boolean))) {
-              await checkModel(model, project, location, request);
-            }
-          }
-          if (Object.keys(updates).length || changedTarget) {
-            saveToolSettings(backend, updates, { ...saved, projectId: project, region: location, managedAuth: managed || undefined });
-            projectId = project;
-            region = location;
-            flexUnavailableForSession = false;
-          }
-        } else {
-          resolveDeveloperKey(AGENT_DIR);
-          if (Object.keys(updates).length) saveToolSettings(backend, updates);
-        }
-        selectBackend(backend);
-        ctx.ui.notify(`${BACKEND_LABELS[backend]} selected.${vertex ? "" : " Check Free Tier eligibility in AI Studio."}`, "info");
-        return;
+        continue;
       } else {
         const tool = tools.find(name => TOOL_LABELS[name] === action);
         if (!tool && action !== configureAll) continue;
@@ -1261,16 +1239,46 @@ async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
         const current = tool ? draft(tool) : { model: "", thinking: "default" as const };
         const next = await chooseModel(ctx, backend, tool ?? "all tools", current, listed ?? [], listed ? undefined : `${label}: ${connection}`);
         if (!next) continue;
-        if (tool) edits[backend][tool] = next;
+        if (tool) updates[tool] = next;
         else {
           for (const name of tools) {
             const currentLevel = draft(name).thinking;
             const thinking = thinkingLevels(next.model).includes(currentLevel) ? currentLevel : "default";
-            edits[backend][name] = { model: next.model, thinking };
+            updates[name] = { model: next.model, thinking };
           }
         }
       }
+      if (action !== "Backend" && !Object.keys(updates).length &&
+          project === projectId && location === region && managed === !!saved.managedAuth) continue;
+      if (backend === "vertex") {
+        if (!project && Object.keys(updates).length) throw new Error("Choose a project first.");
+        const changedTarget = project !== projectId || location !== region || managed !== !!saved.managedAuth;
+        const toCheck = changedTarget || backend !== activeBackend ? tools.map(tool => updates[tool] ?? draft(tool)) : Object.values(updates);
+        if (managed) managedConnection(project, location);
+        if (project && toCheck.some(setting => setting.model)) {
+          const request = await cloudRequest(project, location, managed);
+          for (const model of new Set(toCheck.map(setting => setting.model).filter(Boolean))) {
+            await checkModel(model, project, location, request);
+          }
+        }
+        if (Object.keys(updates).length || changedTarget) {
+          saveToolSettings(backend, updates, { ...saved, projectId: project, region: location, managedAuth: managed || undefined });
+          projectId = project;
+          region = location;
+          flexUnavailableForSession = false;
+        }
+      } else {
+        if (Object.keys(updates).length) {
+          resolveDeveloperKey(AGENT_DIR);
+          saveToolSettings(backend, updates);
+        }
+      }
+      selectBackend(backend);
     } catch (err) {
+      backend = previousBackend;
+      project = projectId;
+      location = region;
+      managed = !!saved.managedAuth;
       const message = err instanceof Error ? err.message : String(err);
       if (action === "Test connection") {
         connection = "";

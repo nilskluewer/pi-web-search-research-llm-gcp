@@ -88,7 +88,7 @@ class SetupSearchTest(unittest.TestCase):
                 prompts = setup(proc, iter(["Backend", "Google Cloud", "Project", project,
                                             "Location", region, "Web Search", model, "low",
                                             "Web Research", big, "medium", "Web Fetch", big, "default",
-                                            "Test connection", "Back to settings", "Done"]))
+                                            "Test connection", "Back to settings", None]))
                 self.assertIn("Connection successful", prompts[-2])
                 self.assertIn(f"Google Cloud ({region})", prompts[-2])
                 self.assertEqual(prompts[-2].count("Listed ·"), 3)
@@ -98,10 +98,12 @@ class SetupSearchTest(unittest.TestCase):
                             "models": {"short": model, "long": big, "fetch": big},
                             "thinking": {"short": "low", "long": "medium", "fetch": "default"}}
                 self.assertEqual(json.loads(config.read_text()), expected)
-                # Cancel at the final thinking selector after other new choices.
+                # Esc cancels only the unfinished field.
                 setup(proc, iter(["Web Search", big, "high", "Web Fetch", "Keep", None, None]))
+                expected["models"]["short"] = big
+                expected["thinking"]["short"] = "high"
                 self.assertEqual(json.loads(config.read_text()), expected)
-                setup(proc, iter(["Project", "another-project", None]))
+                setup(proc, iter(["Project", None, None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
                 setup(proc, iter(["Project", "invalid/project", None]))
                 self.assertEqual(json.loads(config.read_text()), expected)
