@@ -4,6 +4,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 
 // Contract: never choose a model implicitly; each saved tool setting must reach only
 // that tool's Vertex request. "default" must omit thinkingConfig, not send OFF.
@@ -196,7 +197,7 @@ test("unified search keeps backend credentials, requests, and settings isolated"
       assert.equal(result.details.cost, undefined);
       assert.match(network.at(-1).url, /^https:\/\/generativelanguage.googleapis.com\//);
       assert.deepEqual(network.at(-1).options.headers, {
-        "Content-Type": "application/json", "X-Goog-Api-Key": "developer-key",
+        "Content-Type": "application/json", "X-Goog-Api-Key": "developer-key", "Accept-Encoding": "identity",
       });
       assert.equal(requests.at(-1).serviceTier, undefined);
       assert.equal(requests.at(-1).labels, undefined);
@@ -312,6 +313,18 @@ test("cancelling TUI catalog discovery aborts transport without editing settings
   });
 });
 
+test("Developer catalog works when a cache strips Content-Encoding from gzip responses", async () => {
+  await fixture(async ({directory}) => {
+    process.env.GEMINI_API_KEY = "test-key";
+    const {listDeveloperModels} = await import("../extensions/gemini-developer.ts");
+    const page = JSON.stringify({models:[{name:"models/gemini-4-neon",supportedGenerationMethods:["generateContent"]}]});
+    globalThis.fetch = async (_, options) => new Response(
+      new Headers(options.headers).get("accept-encoding") === "identity" ? page : gzipSync(page)
+    );
+    assert.deepEqual(await listDeveloperModels(directory), ["gemini-4-neon"]);
+  });
+});
+
 test("Developer setup displays a paginated catalog, keeps manual entry, and writes nothing when cancelled", async () => {
   await fixture(async ({ directory, configPath }) => {
     const originalFetch = globalThis.fetch;
@@ -325,7 +338,7 @@ test("Developer setup displays a paginated catalog, keeps manual entry, and writ
     const selectionPath = join(directory, "web-search-research.json");
     globalThis.fetch = async (url, options) => {
       calls.push(url.searchParams.get("pageToken"));
-      assert.deepEqual(options.headers, { "X-Goog-Api-Key": "developer-key" });
+      assert.deepEqual(options.headers, { "X-Goog-Api-Key": "developer-key", "Accept-Encoding": "identity" });
       const model = (id, method = "generateContent") => ({ name: `models/${id}`, supportedGenerationMethods: [method] });
       if (url.searchParams.has("pageToken")) {
         return Response.json({models: [model("gemini-2.5-flash-lite"), model("gemini-2.5-pro"), model("gemini-4-neon"), {...model("gemini-5-old"), launchStage:"DEPRECATED"}, model("gemini-transcribe-1"), model("gemini-nano-banana-3"), model("gemini-image-generation")]});
@@ -415,7 +428,7 @@ test("switching to the Developer API clears prior Cloud failures and never sends
     const steps = ["Test connection", "Back to settings", "Backend", "Gemini Developer API", "Test connection", "Back to settings", undefined];
     globalThis.fetch = async (url, opts) => {
       if (url.hostname !== "generativelanguage.googleapis.com") throw new Error("Cloud failure");
-      assert.deepEqual(opts.headers, {"X-Goog-Api-Key": "test-key"});
+      assert.deepEqual(opts.headers, {"X-Goog-Api-Key": "test-key", "Accept-Encoding": "identity"});
       return Response.json({models: []});
     };
     await app.command("", "search-setup", {hasUI:true, ui:{

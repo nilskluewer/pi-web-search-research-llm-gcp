@@ -23,7 +23,8 @@ export function resolveDeveloperKey(agentDir: string): string {
 }
 
 export async function listDeveloperModels(agentDir: string, cancel?: AbortSignal): Promise<string[]> {
-  const headers = { "X-Goog-Api-Key": resolveDeveloperKey(agentDir) };
+  // Some caches return gzip bytes without a Content-Encoding header.
+  const headers = { "X-Goog-Api-Key": resolveDeveloperKey(agentDir), "Accept-Encoding": "identity" };
   const deadline = AbortSignal.timeout(10_000);
   const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
   const names = new Set<string>();

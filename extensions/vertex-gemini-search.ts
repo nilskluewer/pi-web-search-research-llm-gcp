@@ -664,6 +664,7 @@ async function runGemini(
         : timeoutSignal;
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
+      "Accept-Encoding": "identity",
       ...authHeaders,
     };
     if (paidKey) headers["X-Goog-Api-Key"] = paidKey;
