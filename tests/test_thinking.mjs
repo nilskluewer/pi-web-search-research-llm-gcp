@@ -17,6 +17,7 @@ async function load(directory, managed = () => undefined) {
     .replace(/^import \{ getAgentDir,.*\} from "@earendil-works\/pi-coding-agent";$/m, `const getAgentDir = () => ${JSON.stringify(directory)}; class BorderedLoader { controller = new AbortController(); signal = this.controller.signal; cancel() { this.controller.abort(); this.onAbort(); } }`)
     .replace('"./model-policy.ts"', JSON.stringify(new URL('../extensions/model-policy.ts', import.meta.url).href))
     .replace('"./gemini-developer.ts"', JSON.stringify(new URL('../extensions/gemini-developer.ts', import.meta.url).href))
+    .replace('"./claude-search.ts"', JSON.stringify(new URL('../extensions/claude-search.ts', import.meta.url).href))
     .replace('import { Text } from "@earendil-works/pi-tui";', 'const Text = class {};')
     .replace('import { Type } from "typebox";', 'const Type = new Proxy({}, { get: () => () => ({}) });');
   const extension = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(code)).toString("base64")}#${moduleId++}`);
@@ -31,7 +32,7 @@ async function load(directory, managed = () => undefined) {
   return {
     notifications,
     command: (args, name = "search-thinking", ctx = context) => commands.get(name).handler(args, ctx),
-    execute: (name, signal) => tools.get(name).execute("test", name === "web_fetch" ? { url: "https://example.com/" } : { query: "test" }, signal),
+    execute: (name, signal, query = "test") => tools.get(name).execute("test", name === "web_fetch" ? { url: "https://example.com/" } : { query }, signal),
   };
 }
 
@@ -78,7 +79,7 @@ test("unconfigured tools make no requests; explicit environment models survive r
         writeFileSync(join(directory, "web-search-research.json"), JSON.stringify({backend}));
         const app = await load(directory);
         for (const tool of ["web_search", "web_research", "web_fetch"]) {
-          assert.match((await app.execute(tool)).content[0].text, /not configured.*\/search-setup/);
+          await assert.rejects(app.execute(tool), /not configured.*\/search-setup/);
         }
         await app.command("status", "search-model");
         assert.match(app.notifications.at(-1).message, /web_search: Not configured/);
@@ -185,7 +186,7 @@ test("unified search keeps backend credentials, requests, and settings isolated"
     writeFileSync(join(directory, "auth.json"), JSON.stringify({gemini: {key: "developer-key"}}));
     try {
       const app = await load(directory);
-      assert.match((await app.execute("web_search")).content[0].text, /Choose a Gemini backend/);
+      await assert.rejects(app.execute("web_search"), /Choose a search backend/);
       assert.equal(network.length, 0);
       await app.command("developer", "search-backend");
       await app.command("flex", "search-pricing");
@@ -221,6 +222,71 @@ test("unified search keeps backend credentials, requests, and settings isolated"
       if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = previousKey;
     }
+  });
+});
+
+test("Claude and Gemini route independently; search queries containing URLs never enable fetch", async () => {
+  await fixture(async ({ directory, configPath, original }) => {
+    const claude = { short: { model: "claude-haiku-5-5", maxUses: 2 } };
+    writeFileSync(configPath, JSON.stringify({ ...original, claude }));
+    const app = await load(directory);
+    const calls = new Map();
+    const citation = { type: "web_search_result_location", url: "https://www.example.org/fact", title: "Test source" };
+    const searched = { type: "web_search_tool_result", content: [{ type: "web_search_result", url: citation.url }] };
+    const success = {
+      stop_reason: "end_turn",
+      content: [
+        { type: "text", text: "Progress" }, searched,
+        { type: "text", text: "Grounded fact.", citations: [citation, citation] },
+      ],
+      usage: { input_tokens: 31, output_tokens: 15, server_tool_use: { web_search_requests: 1 } },
+    };
+    let reply = success;
+    globalThis.fetch = async (target, options) => {
+      const url = new URL(target);
+      assert.equal(options.headers.Authorization, "Bearer test-token");
+      const body = JSON.parse(options.body);
+      calls.set(url.pathname, body);
+      if (url.pathname.endsWith(":rawPredict")) return Response.json(reply);
+      return Response.json({ candidates: [{ content: { parts: [{ text: "Gemini answer" }] } }] });
+    };
+    const query = "Check a fact mentioning https://example.net/page";
+    const [short, long, page] = await Promise.all([
+      app.execute("web_search", undefined, query),
+      app.execute("web_research", undefined, query),
+      app.execute("web_fetch"),
+    ]);
+    const base = "/v1/projects/sample-project/locations/eu/publishers";
+    const anthropic = calls.get(base + "/anthropic/models/claude-haiku-5-5:rawPredict");
+    assert.deepEqual(anthropic.tools, [{ type: "web_search_20250305", name: "web_search", max_uses: 2 }]);
+    assert.deepEqual(anthropic.messages, [{ role: "user", content: query }]);
+    assert.deepEqual(calls.get(base + "/google/models/test-research:generateContent").tools, [{ google_search: {} }]);
+    assert.deepEqual(calls.get(base + "/google/models/test-fetch:generateContent").tools, [{ url_context: {} }]);
+    assert.deepEqual(short.structuredContent, {
+      answer: "Grounded fact. [1]", sources: [{ index: 1, host: "example.org", title: "Test source", url: citation.url }],
+      provider: "claude", model: "claude-haiku-5-5", truncated: false,
+    });
+    assert.equal(short.details.cost.searchRequests, 1);
+    assert.equal(short.details.serviceTier, "standard");
+    assert.equal(long.structuredContent.model, "test-research");
+    assert.equal(page.structuredContent.provider, "gemini");
+
+    for (const [failure, error] of [
+      [{ ...success, stop_reason: "max_tokens" }, /max_tokens/],
+      [{ ...success, content: [searched, { type: "text", text: "No citations" }] }, /no cited web answer/],
+      [{ ...success, content: [{ ...searched, content: { error_code: "max_uses_exceeded" } }] }, /reached the search limit/],
+    ]) {
+      reply = failure;
+      calls.clear();
+      await assert.rejects(app.execute("web_search", undefined, query), error);
+      assert.equal(calls.size, 1);
+      assert.ok([...calls.keys()][0].endsWith(":rawPredict"));
+    }
+
+    calls.clear();
+    writeFileSync(configPath, JSON.stringify({ ...original, claude, managedAuth: true }));
+    await assert.rejects((await load(directory)).execute("web_search"), /Standalone authentication/);
+    assert.equal(calls.size, 0);
   });
 });
 
@@ -260,9 +326,11 @@ test("empty or thought-only responses never produce a successful answer", async 
   await fixture(async ({app}) => {
     globalThis.fetch = async () => Response.json({candidates:[{finishReason:"SAFETY",content:{parts:[{thought:true,text:"private"}]}}]});
     for (const tool of ["web_search","web_research","web_fetch"]) {
-      const result = await app.execute(tool);
-      assert.match(result.content[0].text, /no text.*SAFETY/);
-      assert.doesNotMatch(result.content[0].text, /private/);
+      await assert.rejects(app.execute(tool), error => {
+        assert.match(error.message, /no text.*SAFETY/);
+        assert.doesNotMatch(error.message, /private/);
+        return true;
+      });
     }
   });
 });
@@ -325,7 +393,7 @@ test("paid fallback shows per-tool deadlines and never opens a connection on set
       await app.execute("web_research");
       assert.equal(deadlines.mock.calls.at(-1).arguments[0], 150000);
       process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS = "0";
-      assert.match((await app.execute("web_research")).content[0].text, /between 1 and 260/);
+      await assert.rejects(app.execute("web_research"), /between 1 and 260/);
     } finally {
       if (old === undefined) delete process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS;
       else process.env.GEMINI_WEB_RESEARCH_TIMEOUT_SECONDS = old;
@@ -344,6 +412,7 @@ test("cancelling TUI catalog discovery aborts transport without editing settings
     let screens = 0;
     await app.command("", "search-setup", {hasUI:true, mode:"tui", ui:{
       select: async (title, items) => {
+        if (title === "Search provider") return items.find(item => item.startsWith("Gemini"));
         assert.match(title, /Web Search Settings/);
         if (++screens === 1) return items.find(item => item.startsWith("Web Search"));
       },
@@ -436,7 +505,7 @@ test("legacy models stay saved until explicit bulk selection; cancel and reset a
     globalThis.fetch = async () => Response.json({models: [
       {name: "models/gemini-future", supportedGenerationMethods: ["generateContent"]},
     ]});
-    for (const steps of [["Done"], ["Use one model", undefined, undefined], ["Use one model", "gemini-future", undefined]]) {
+    for (const steps of [["Done"], ["Use one Gemini model", undefined, undefined], ["Use one Gemini model", "gemini-future", undefined]]) {
       let first = true;
       await app.command("", "search-setup", { hasUI: true, ui: {
         select: async (_, options) => {
@@ -454,11 +523,13 @@ test("legacy models stay saved until explicit bulk selection; cancel and reset a
     assert.deepEqual(Object.values(saved).map(x => x.model), Array(3).fill("gemini-future"));
     assert.equal(saved.web_fetch.thinking, "low");
     globalThis.fetch = async () => new Response("raw response should not appear", {status: 404});
-    const error = (await app.execute("web_search")).content[0].text;
-    assert.match(error, /404.*gemini-future.*\/search-setup/);
-    assert.doesNotMatch(error, /raw response/);
+    await assert.rejects(app.execute("web_search"), error => {
+      assert.match(error.message, /404.*gemini-future.*\/search-setup/);
+      assert.doesNotMatch(error.message, /raw response/);
+      return true;
+    });
     await app.command("web_search default", "search-model");
-    assert.match((await (await load(directory)).execute("web_search")).content[0].text, /not configured/);
+    await assert.rejects((await load(directory)).execute("web_search"), /not configured/);
   });
 });
 
@@ -526,9 +597,9 @@ test("managed Cloud authentication is opt-in, pins the target and never falls ba
     assert.ok(calls.at(-1).includes("/projects/managed-project/locations/global/"));
     const before = network.length;
     connection = {...connection, location:"eu"};
-    assert.match((await reloaded.execute("web_search")).content[0].text, /approve the change/);
+    await assert.rejects(reloaded.execute("web_search"), /approve the change/);
     connection = undefined;
-    assert.match((await reloaded.execute("web_search")).content[0].text, /pi install npm:/);
+    await assert.rejects(reloaded.execute("web_search"), /pi install npm:/);
     assert.equal(network.length, before);
   });
 });
@@ -539,8 +610,7 @@ test("missing gcloud explains PATH and restart, not an expired login", async () 
     try {
       process.env.PATH = directory;
       delete process.env.VERTEX_ACCESS_TOKEN;
-      const result = await app.execute("web_search");
-      assert.match(result.content[0].text, /gcloud not found.*PATH.*gcloud --version.*restart Pi/);
+      await assert.rejects(app.execute("web_search"), /gcloud not found.*PATH.*gcloud --version.*restart Pi/);
     } finally { process.env.PATH = old; }
   });
 });

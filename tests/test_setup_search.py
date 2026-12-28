@@ -86,8 +86,8 @@ class SetupSearchTest(unittest.TestCase):
                 commands = receive(proc)
                 self.assertIn("setup-search", [c["name"] for c in commands["data"]["commands"]])
                 prompts = setup(proc, iter(["Backend", "Google Cloud", "Project", project,
-                                            "Location", region, "Web Search", model, "low",
-                                            "Web Research", big, "medium", "Web Fetch", big, "default",
+                                            "Location", region, "Web Search", "Gemini", model, "low",
+                                            "Web Research", "Gemini", big, "medium", "Web Fetch", big, "default",
                                             "Test connection", "Back to settings", None]))
                 self.assertIn("Connection successful", prompts[-2])
                 self.assertIn(f"Google Cloud ({region})", prompts[-2])
@@ -99,7 +99,7 @@ class SetupSearchTest(unittest.TestCase):
                             "thinking": {"short": "low", "long": "medium", "fetch": "default"}}
                 self.assertEqual(json.loads(config.read_text()), expected)
                 # Esc cancels only the unfinished field.
-                setup(proc, iter(["Web Search", big, "high", "Web Fetch", "Keep", None, None]))
+                setup(proc, iter(["Web Search", "Gemini", big, "high", "Web Fetch", "Keep", None, None]))
                 expected["models"]["short"] = big
                 expected["thinking"]["short"] = "high"
                 self.assertEqual(json.loads(config.read_text()), expected)
@@ -114,6 +114,26 @@ class SetupSearchTest(unittest.TestCase):
                 expected["models"]["fetch"] = model
                 expected["thinking"]["fetch"] = "default"
                 self.assertEqual(json.loads(config.read_text()), expected)
+                if not live:
+                    setup(proc, iter(["Web Search", "Claude", "claude-haiku-5-5", None, None]))
+                    self.assertEqual(json.loads(config.read_text()), expected)
+                    prompts = setup(proc, iter(["Web Search", "Claude", "claude-haiku-5-5", "2",
+                                                "Web Research", "Claude", "claude-opus-5-6", "3",
+                                                "Test connection", "Back to settings", "Done"]))
+                    self.assertIn("Search provider", prompts)
+                    self.assertIn("Listed · claude-haiku-5-5", prompts[-2])
+                    self.assertIn("Listed · claude-opus-5-6", prompts[-2])
+                    expected["claude"] = {
+                        "short": {"model": "claude-haiku-5-5", "maxUses": 2},
+                        "long": {"model": "claude-opus-5-6", "maxUses": 3},
+                    }
+                    self.assertEqual(json.loads(config.read_text()), expected)
+
+            if not live:
+                with start() as proc:
+                    setup(proc, iter(["Web Search", "Gemini", "Keep", "Keep", "Done"]))
+                    del expected["claude"]["short"]
+                    self.assertEqual(json.loads(config.read_text()), expected)
 
 
 if __name__ == "__main__":

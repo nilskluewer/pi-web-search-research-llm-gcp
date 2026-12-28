@@ -11,6 +11,12 @@ export default function () {
         { name: "publishers/google/models/gemini-4-neon" },
       ] });
     }
+    if (url.pathname === "/v1beta1/publishers/anthropic/models") {
+      return Response.json({ publisherModels: [
+        { name: "publishers/anthropic/models/claude-haiku-5-5" },
+        { name: "publishers/anthropic/models/claude-opus-5-6" },
+      ] });
+    }
     if (url.pathname.endsWith(":countTokens")) return Response.json({ totalTokens: 1 });
     throw new Error(`Unexpected Vertex operation in setup test: ${url}`);
   };

@@ -51,7 +51,9 @@ const onData = (chunk) => {
     try {
       const message = JSON.parse(line)
       if (message.type === "response" && message.command === "get_commands") {
-        return finish(message.success ? undefined : "get_commands failed: " + JSON.stringify(message))
+        if (!message.success) return finish("get_commands failed: " + JSON.stringify(message))
+        const commands = message.data?.commands?.map(command => command.name) ?? []
+        return finish(commands.includes("setup-search") ? undefined : "setup-search command missing")
       }
     } catch {}
   }
