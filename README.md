@@ -25,7 +25,7 @@ Enter these slash commands in Pi, not in your shell:
 
 | Command | Action | Saved across sessions? |
 | --- | --- | --- |
-| `/web-search` or `/web-search setup` | Open Web Search Settings, edit a tool or test the connection. Interactive only. | Yes |
+| `/web-search`, `/web-search setup`, or `/setup-search` | Open Web Search Settings, edit a tool or test the connection. Interactive only. | Yes |
 | `/web-search backend [developer\|vertex\|status]` | Show or explicitly switch the active backend. | Yes |
 | `/web-search model [status]` / `/web-search model <tool> <model\|default>` | Show active models, set a Gemini model, or clear a tool's override. Use setup to choose Claude. | Yes |
 | `/web-search thinking [status]` / `/web-search thinking <tool> <level>` | Show thinking settings or set a level for a Gemini tool. | Yes |

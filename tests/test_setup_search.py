@@ -61,8 +61,8 @@ class SetupSearchTest(unittest.TestCase):
                 line, buffers[proc.pid] = buffer.split(b"\n", 1)
                 return json.loads(line)
 
-            def setup(proc, answers):
-                send(proc, {"id": "setup", "type": "prompt", "message": "/web-search"})
+            def setup(proc, answers, command="/web-search"):
+                send(proc, {"id": "setup", "type": "prompt", "message": command})
                 prompts = []
                 while True:
                     event = receive(proc)
@@ -84,7 +84,10 @@ class SetupSearchTest(unittest.TestCase):
             with start() as proc:
                 send(proc, {"id": "commands", "type": "get_commands"})
                 commands = receive(proc)
-                self.assertIn("web-search", [c["name"] for c in commands["data"]["commands"]])
+                names = {c["name"] for c in commands["data"]["commands"]}
+                self.assertTrue({"web-search", "setup-search"} <= names, names)
+                self.assertFalse(names & {"search-setup", "search-thinking", "search-pricing", "search-model", "search-backend"})
+                self.assertEqual(setup(proc, iter([None]), "/setup-search"), setup(proc, iter([None])))
                 prompts = setup(proc, iter(["Backend", "Google Cloud", "Project", project,
                                             "Location", region, "Web Search", "Gemini", model, "low",
                                             "Web Research", "Gemini", big, "medium", "Web Fetch", big, "default",

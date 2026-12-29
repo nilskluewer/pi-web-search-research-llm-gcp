@@ -1624,6 +1624,11 @@ export default function (pi: ExtensionAPI) {
     );
   }
 
+  pi.registerCommand("setup-search", {
+    description: "Open Web Search Settings.",
+    handler: searchSetup,
+  });
+
   const actions = ["setup", "backend", "model", "thinking", "pricing"];
   pi.registerCommand("web-search", {
     description: "Configure web search, test the connection, or adjust backend, model, thinking and pricing.",

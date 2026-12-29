@@ -1,6 +1,6 @@
 {
   "name": "pi-web-search-research-llm-gcp",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Cited web search and research with Gemini or Claude, and URL fetching with Gemini, for the Pi coding agent.",
   "type": "module",
   "keywords": [
