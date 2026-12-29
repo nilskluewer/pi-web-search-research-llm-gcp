@@ -53,17 +53,17 @@ class ThinkingCommandTest(unittest.TestCase):
                     proc.communicate(timeout=10)
 
             notices = run_commands([
-                "/search-thinking web_search low",
-                "/search-thinking web_research medium",
-                "/search-thinking web_fetch minimal",
-                "/search-thinking status",
+                "/web-search thinking web_search low",
+                "/web-search thinking web_research medium",
+                "/web-search thinking web_fetch minimal",
+                "/web-search thinking status",
             ])
             expected_status = "web_search: low, web_research: medium, web_fetch: minimal"
             self.assertEqual(notices[-1]["message"], expected_status)
             self.assertEqual(json.loads(config.read_text()), original | {
                 "thinking": {"short": "low", "long": "medium", "fetch": "minimal"},
             })
-            notices = run_commands(["/search-thinking", "/search-thinking web_fetch default"])
+            notices = run_commands(["/web-search thinking", "/web-search thinking web_fetch default"])
             self.assertEqual(notices[0]["message"], expected_status)
             self.assertEqual(json.loads(config.read_text())["thinking"]["fetch"], "default")
 

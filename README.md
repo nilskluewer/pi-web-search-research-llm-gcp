@@ -7,7 +7,7 @@ Web search, research, and URL fetching for the [Pi coding agent](https://pi.dev/
 
 ## Setup
 
-Install with `pi install npm:pi-web-search-research-llm-gcp`, then run `/setup-search` in Pi. You do not need a separate model package.
+Install with `pi install npm:pi-web-search-research-llm-gcp`, then run `/web-search` in Pi. You do not need a separate model package.
 
 **Gemini Developer API:** Create a key in [Google AI Studio](https://aistudio.google.com/api-keys). Set `GEMINI_API_KEY` before starting Pi, or use Pi's Gemini key entry (`gemini.key` in the agent directory's `auth.json`). The environment variable takes precedence. Select **Gemini Developer API** in setup. No `gcloud` needed.
 
@@ -25,21 +25,21 @@ Enter these slash commands in Pi, not in your shell:
 
 | Command | Action | Saved across sessions? |
 | --- | --- | --- |
-| `/search-setup` or `/setup-search` | Open Web Search Settings, edit a tool or test the connection. Interactive only. | Yes |
-| `/search-backend [developer\|vertex\|status]` | Show or explicitly switch the active backend. | Yes |
-| `/search-model [status]` / `/search-model <tool> <model\|default>` | Show active models, set a Gemini model, or clear a tool's override. Use setup to choose Claude. | Yes |
-| `/search-thinking [status]` / `/search-thinking <tool> <level>` | Show thinking settings or set a level for a Gemini tool. | Yes |
-| `/search-pricing [flex\|standard\|status]` | Gemini on Vertex only: prefer Flex with Standard fallback, force Standard, or show the preference. | No |
+| `/web-search` or `/web-search setup` | Open Web Search Settings, edit a tool or test the connection. Interactive only. | Yes |
+| `/web-search backend [developer\|vertex\|status]` | Show or explicitly switch the active backend. | Yes |
+| `/web-search model [status]` / `/web-search model <tool> <model\|default>` | Show active models, set a Gemini model, or clear a tool's override. Use setup to choose Claude. | Yes |
+| `/web-search thinking [status]` / `/web-search thinking <tool> <level>` | Show thinking settings or set a level for a Gemini tool. | Yes |
+| `/web-search pricing [flex\|standard\|status]` | Gemini on Vertex only: prefer Flex with Standard fallback, force Standard, or show the preference. | No |
 
 ### Setup flow
 
-**Upgrade from 0.x:** Neither backend supplies a model automatically. Saved model IDs (including Gemini 2.5), explicit thinking levels and Google Cloud environment settings remain in effect. If a tool relied on an implicit model, it now prompts you to run `/search-setup` before making any request.
+**Upgrade from 0.x:** Neither backend supplies a model automatically. Saved model IDs (including Gemini 2.5), explicit thinking levels and Google Cloud environment settings remain in effect. If a tool relied on an implicit model, it now prompts you to run `/web-search` before making any request.
 
 1. Choose a backend. Google Cloud also requires a project and location; the Developer API only needs an API key.
 2. Edit one tool at a time. For search and research on Google Cloud, choose the provider first. Setup loads only that provider's model catalog. **Use one Gemini model for all tools** switches all three tools to the same Gemini model and keeps any supported thinking levels.
 3. Each completed selection saves immediately. Esc cancels an unfinished field. Esc or **Done** closes the overview without undoing completed changes.
 
-The picker ranks stable numbered models by descending version, then previews and rolling aliases. Google does not consistently publish release dates in its catalogs. Connection results belong to the selected backend and clear when you switch targets.
+The picker pins the configured model first, then sorts Gemini and Claude by descending numeric version, snapshot date, and finally name. Unversioned aliases appear last. Google does not consistently publish release dates in its catalogs. Connection results belong to the selected backend and clear when you switch targets.
 
 **Test capabilities** asks before sending fixed prompts at standard pricing. It tests Gemini text and grounding, and makes one cited search request per configured Claude model. It never uses the fallback key. A Gemini search needs grounding metadata and a fetch needs a successful URL retrieval to count as verified. A missing result is not proof of a quota restriction. Developer API requests stop on HTTP 429. Check [AI Studio limits](https://aistudio.google.com/rate-limit) and [grounding pricing](https://aistudio.google.com/docs/pricing). Free text generation does not imply free Google Search access.
 
@@ -89,7 +89,7 @@ The result is model-generated Markdown, not a byte-for-byte copy of the original
 
 ## Configuration
 
-Pi stores the selected backend in `web-search-research.json` in its agent directory. Existing `gemini-search.json` (Developer API) and `vertex-gemini-search.json` (Vertex AI) settings are reused, not overwritten by installation. A saved backend takes precedence. A Gemini key alone selects Developer API; a Vertex project alone selects Vertex. If both backends are detected without a saved selection, run `/setup-search` or `/search-backend` to choose one explicitly.
+Pi stores the selected backend in `web-search-research.json` in its agent directory. Existing `gemini-search.json` (Developer API) and `vertex-gemini-search.json` (Vertex AI) settings are reused, not overwritten by installation. A saved backend takes precedence. A Gemini key alone selects Developer API; a Vertex project alone selects Vertex. If both backends are detected without a saved selection, run `/web-search` or `/web-search backend` to choose one explicitly.
 
 Saved Vertex project, region, and model values take precedence over these environment variables. Claude choices and search limits are saved per tool in `vertex-gemini-search.json`; choosing Gemini for that tool clears its Claude override.
 
@@ -105,24 +105,24 @@ Saved Vertex project, region, and model values take precedence over these enviro
 
 ### Thinking levels
 
-Use `/setup-search` to choose a Gemini model and thinking level independently for each tool. You can also use these shortcuts:
+Use `/web-search` to choose a Gemini model and thinking level independently for each tool. You can also use these shortcuts:
 
 ```text
-/search-thinking web_search medium
-/search-thinking web_research xhigh
-/search-thinking web_fetch minimal
-/search-thinking status
+/web-search thinking web_search medium
+/web-search thinking web_research xhigh
+/web-search thinking web_fetch minimal
+/web-search thinking status
 ```
 
 Accepted levels: `minimal`, `low`, `medium`, `high`, `xhigh`, and `default`. `default` omits `thinkingConfig` and lets the model choose; it does **not** disable thinking. Gemini 2.5 models use `default` here because they do not accept `thinkingLevel`.
 
-New selections use `default` thinking unless you choose another level. `/search-model <tool> default` removes the saved model override. If the restored model does not support the previous thinking level, the tool uses `default` thinking. The reset restores the corresponding Google Cloud environment model if set; otherwise the tool becomes unconfigured.
+New selections use `default` thinking unless you choose another level. `/web-search model <tool> default` removes the saved model override. If the restored model does not support the previous thinking level, the tool uses `default` thinking. The reset restores the corresponding Google Cloud environment model if set; otherwise the tool becomes unconfigured.
 
 Changes apply to the next tool call without a restart. Each result includes its configured `thinkingLevel`. Supported levels depend on the model; use `default` if the backend rejects the override. Lower thinking may reduce latency, but does not limit web search or page retrieval time.
 
 ### Vertex AI authentication
 
-**Managed (optional):** Install or update `@nilskluewer/pi-gcp-agent-platform` (1.0.0 or later), run `/reload`, then configure `/gcp-setup`. In `/search-setup`, choose **Google Cloud → Authentication → Use /gcp-setup**, check the project and location before selecting the connection, then select search models. The GCP package handles Application Default Credentials (ADC), a service account JSON key, or service account impersonation. No token or key is copied into search settings. A missing integration or changed project/location stops search until you reselect the managed target or choose Standalone. Changing credentials for the same target in `/gcp-setup` applies to managed search as well.
+**Managed (optional):** Install or update `@nilskluewer/pi-gcp-agent-platform` (1.0.0 or later), run `/reload`, then configure `/gcp-setup`. In `/web-search`, choose **Google Cloud → Authentication → Use /gcp-setup**, check the project and location before selecting the connection, then select search models. The GCP package handles Application Default Credentials (ADC), a service account JSON key, or service account impersonation. No token or key is copied into search settings. A missing integration or changed project/location stops search until you reselect the managed target or choose Standalone. Changing credentials for the same target in `/gcp-setup` applies to managed search as well.
 
 **Standalone (default):** No companion package required. If Pi cannot find `gcloud`, install the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install), check `gcloud --version` and restart Pi from that terminal. If the login expires, run `gcloud auth login`, then **Test connection**. Authentication follows this order:
 
@@ -170,7 +170,7 @@ The estimate uses response token counts from Vertex AI and approximate list toke
 Flex is preferred by default via the Vertex AI Flex PayGo headers.
 If the project or region does not support Flex, the extension falls back to the standard tier and reports `standard pricing` in that result.
 
-The pricing preference applies to Gemini on Vertex. Each Pi session starts with `flex`. Use `/search-pricing standard` to bypass Flex, or `/search-pricing flex` to try Flex again after a fallback. These changes do not persist across sessions.
+The pricing preference applies to Gemini on Vertex. Each Pi session starts with `flex`. Use `/web-search pricing standard` to bypass Flex, or `/web-search pricing flex` to try Flex again after a fallback. These changes do not persist across sessions.
 
 Claude always uses Standard. The estimate uses the model's list token rates and the reported number of searches, at `CLAUDE_SEARCH_USD_PER_1000=10` by default. Check your Vertex AI pricing for actual charges.
 
@@ -185,7 +185,7 @@ pi remove npm:@nilskluewer/pi-vertex-gemini-search
 pi install npm:pi-web-search-research-llm-gcp
 ```
 
-Run `/reload` in Pi, then `/search-backend` to confirm which backend is active. The unified package reuses both previous settings files. Run `/setup-search` if you want to change providers or models.
+Run `/reload` in Pi, then `/web-search backend` to confirm which backend is active. The unified package reuses both previous settings files. Run `/web-search` if you want to change providers or models.
 
 ## License
 

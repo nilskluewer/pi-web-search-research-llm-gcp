@@ -21,3 +21,11 @@ test("model picker policy matches adjacent provider checkouts when present", () 
     if (existsSync(dir)) assert.equal(readFileSync(new URL("model-policy.ts", dir), "utf8"), policy);
   }
 });
+
+import { orderedModels } from "../extensions/search-order.ts";
+
+test("search ranks versions before preview status and dates before names", () => {
+  const gemini = ["gemini-4-pro-preview", "gemini-3.10-flash", "gemini-3.5-flash", "gemini-pro-latest"];
+  const claude = ["claude-sonnet-5-6", "claude-opus-5-5@20260201", "claude-haiku-5-5@20260101", "claude-3-7-sonnet@20250219"];
+  for (const ids of [gemini, claude]) assert.deepEqual(orderedModels([...ids].reverse()), ids);
+});

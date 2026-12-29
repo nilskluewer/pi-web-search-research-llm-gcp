@@ -3,7 +3,9 @@ export type ClaudeSearchOptions = { model: string; maxUses: number };
 export const CLAUDE_SEARCH_LIMITS = [1, 2, 3, 5] as const;
 
 export function isClaudeModel(model: unknown): model is string {
-  return typeof model === "string" && /^claude-(haiku|sonnet|opus|fable)-[0-9][a-z0-9.-]*$/.test(model);
+  if (typeof model !== "string") return false;
+  return /^claude-(haiku|sonnet|opus|fable)-\d[a-z0-9.-]*(@\d{8})?$/.test(model)
+    || /^claude-\d+([.-]\d+)?-(haiku|sonnet|opus)(@\d{8}|-\d{8})?$/.test(model);
 }
 
 interface ClaudeReply {
@@ -51,7 +53,7 @@ function parseResult(data: ClaudeReply): ClaudeSearchResult {
     if (block.type === "web_search_tool_result") {
       if (!Array.isArray(block.content)) {
         switch (block.content?.error_code) {
-          case "max_uses_exceeded": throw new Error("Claude reached the search limit. Narrow the query or change the limit in /setup-search.");
+          case "max_uses_exceeded": throw new Error("Claude reached the search limit. Narrow the query or change the limit in /web-search.");
           case "too_many_requests": throw new Error("Claude web search is rate limited. Try again later.");
           case "query_too_long": throw new Error("Claude web search query is too long. Shorten it and try again.");
           default: throw new Error("Claude's web search failed. Check project access and policy.");

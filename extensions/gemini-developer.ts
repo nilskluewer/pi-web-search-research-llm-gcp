@@ -1,4 +1,5 @@
-import { isRetired, newestFirst, type ModelLifecycle } from "./model-policy.ts";
+import { isRetired, type ModelLifecycle } from "./model-policy.ts";
+import { orderedModels } from "./search-order.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -50,5 +51,5 @@ export async function listDeveloperModels(agentDir: string, cancel?: AbortSignal
     }
     pageToken = page.nextPageToken;
   } while (pageToken);
-  return newestFirst(names, id => id);
+  return orderedModels(names);
 }

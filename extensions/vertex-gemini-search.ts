@@ -14,7 +14,7 @@
  * links. They are resolved to their pure destination URLs (via the 302
  * `location` header, no body download) so only clean links enter your context.
  *
- * /setup-search configures the Developer API (API key) or Vertex AI (Cloud credentials).
+ * /web-search configures the Developer API (API key) or Vertex AI (Cloud credentials).
  */
 
 import { execFile } from "node:child_process";
@@ -26,7 +26,8 @@ import { join } from "node:path";
 import { getAgentDir, BorderedLoader, ExtensionInputComponent, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { isLegacy, isRetired, newestFirst, type ModelLifecycle } from "./model-policy.ts";
+import { isLegacy, isRetired, type ModelLifecycle } from "./model-policy.ts";
+import { orderedModels } from "./search-order.ts";
 import { developerEndpoint, listDeveloperModels, resolveDeveloperKey } from "./gemini-developer.ts";
 import { CLAUDE_SEARCH_LIMITS, isClaudeModel, searchClaude, type ClaudeSearchOptions } from "./claude-search.ts";
 
@@ -124,7 +125,7 @@ function selectBackend(backend: Backend): void {
 }
 
 function requireBackend(): Backend {
-  if (!activeBackend) throw new Error("Choose a search backend and models with /search-setup.");
+  if (!activeBackend) throw new Error("Choose a search backend and models with /web-search.");
   return activeBackend;
 }
 let projectId = saved.projectId ?? process.env["VERTEX_PROJECT_ID"];
@@ -134,7 +135,7 @@ function claudeSelection(backend: Backend, tool: ToolName): ClaudeSearchOptions 
   return backend === "vertex" && tool !== "web_fetch" ? saved.claude?.[TOOL_KEYS[tool]] : undefined;
 }
 
-const CLAUDE_AUTH_HINT = "Claude web search requires Standalone authentication. Choose Authentication in /search-setup. Managed /gcp-setup authentication allows Gemini requests only.";
+const CLAUDE_AUTH_HINT = "Claude web search requires Standalone authentication. Choose Authentication in /web-search. Managed /gcp-setup authentication allows Gemini requests only.";
 
 type CloudRequest = (url: string, init: RequestInit) => Promise<Response>;
 type ManagedConnection = { project: string; location: string; authMode: string; request: CloudRequest };
@@ -145,7 +146,7 @@ function managedConnection(project: string | undefined, location: string) {
   if (connection === undefined) throw new Error(installHint);
   if (!connection) throw new Error("No Google Cloud project configured. Run /gcp-setup first.");
   if (connection.project !== project || connection.location !== location) {
-    throw new Error(`/gcp-setup now uses ${connection.project}/${connection.location}. Review Authentication in /search-setup to approve the change.`);
+    throw new Error(`/gcp-setup now uses ${connection.project}/${connection.location}. Review Authentication in /web-search to approve the change.`);
   }
   return connection;
 }
@@ -183,9 +184,9 @@ const vertexHost = (location: string) =>
       ? "aiplatform.googleapis.com"
       : `${location}-aiplatform.googleapis.com`;
 const modelPath = (model: string, location = region, project = projectId, publisher: "google" | "anthropic" = "google") => {
-  if (!project) throw new Error("Google Cloud project missing. Open /search-setup and choose Authentication → Use /gcp-setup or enter a project.");
-  if (!/^[a-z][a-z0-9-]*$/.test(location) || !/^[a-z0-9-]+$/.test(project) || !/^[a-z0-9.-]+$/.test(model)) {
-    throw new Error("Invalid Google Cloud endpoint settings. Check /search-setup.");
+  if (!project) throw new Error("Google Cloud project missing. Open /web-search and choose Authentication → Use /gcp-setup or enter a project.");
+  if (!/^[a-z][a-z0-9-]*$/.test(location) || !/^[a-z0-9-]+$/.test(project) || !(publisher === "anthropic" ? isClaudeModel(model) : /^[a-z0-9.-]+$/.test(model))) {
+    throw new Error("Invalid Google Cloud endpoint settings. Check /web-search.");
   }
   return `https://${vertexHost(location)}/v1/projects/${project}/locations/${location}/publishers/${publisher}/models/${model}`;
 };
@@ -193,7 +194,7 @@ const vertexEndpoint = (model: string) => `${modelPath(model)}:generateContent`;
 
 async function availableModels(project: string, location: string, managed: boolean, signal: AbortSignal, publisher: "google" | "anthropic" = "google"): Promise<string[]> {
   if (publisher === "anthropic" && managed) throw new Error(CLAUDE_AUTH_HINT);
-  if (!/^[a-z][a-z0-9-]*$/.test(location)) throw new Error("Invalid Google Cloud location. Check /search-setup.");
+  if (!/^[a-z][a-z0-9-]*$/.test(location)) throw new Error("Invalid Google Cloud location. Check /web-search.");
   const request = await cloudRequest(project, location, managed, signal);
   const headers = { "X-Goog-User-Project": project, "Accept-Encoding": "identity" };
   const names = new Set<string>();
@@ -225,7 +226,7 @@ async function availableModels(project: string, location: string, managed: boole
     if (pageToken && pageTokens.has(pageToken)) throw new Error("Vertex returned a repeated catalog page token.");
     pageTokens.add(pageToken);
   } while (pageToken);
-  return newestFirst(names, id => id);
+  return orderedModels(names);
 }
 
 async function checkModel(model: string, project: string, location: string, request: CloudRequest): Promise<void> {
@@ -668,7 +669,7 @@ async function runGemini({ query, url, detail }: RunOptions, signal?: AbortSigna
   const backend = requireBackend();
   const tool = detail === "short" ? "web_search" : detail === "long" ? "web_research" : "web_fetch";
   const { model, thinking: thinkingLevel } = toolSettings(backend, tool);
-  if (!model) throw new Error(`${tool} is not configured. Run /search-setup to select a model.`);
+  if (!model) throw new Error(`${tool} is not configured. Run /web-search to select a model.`);
   const currentRegion = backend === "vertex" ? region : undefined;
   const endpoint = backend === "vertex" ? vertexEndpoint(model) : developerEndpoint(model);
   const request: CloudRequest = backend === "vertex" ? await cloudRequest(projectId, region, !!saved.managedAuth, signal) : fetch;
@@ -682,7 +683,7 @@ async function runGemini({ query, url, detail }: RunOptions, signal?: AbortSigna
   let paidFallback = false;
   let primaryData: GeminiResponse | undefined;
   if (!thinkingLevels(model).includes(thinkingLevel)) {
-    throw new Error(`${model} does not accept thinking level ${thinkingLevel}. Run /search-thinking ${tool} default.`);
+    throw new Error(`${model} does not accept thinking level ${thinkingLevel}. Run /web-search thinking ${tool} default.`);
   }
   const runSignal = signal ?? new AbortController().signal;
 
@@ -894,10 +895,10 @@ async function runGemini({ query, url, detail }: RunOptions, signal?: AbortSigna
     const hint = status === 429 ? (backend === "developer"
       ? await quotaHint(response, detail !== "fetch")
       : "Quota or rate limit reached. Check usage and billing or retry later.")
-      : status === 404 ? `${model} or its endpoint is unavailable. Choose another model in /search-setup.`
-      : status === 401 || status === 403 ? "Check credentials and project permissions in /search-setup."
-      : status === 400 ? `Check the API key, model and thinking level for ${tool} in /search-setup.`
-      : status >= 500 ? "Service unavailable. Try again later." : "Check your settings in /search-setup.";
+      : status === 404 ? `${model} or its endpoint is unavailable. Choose another model in /web-search.`
+      : status === 401 || status === 403 ? "Check credentials and project permissions in /web-search."
+      : status === 400 ? `Check the API key, model and thinking level for ${tool} in /web-search.`
+      : status >= 500 ? "Service unavailable. Try again later." : "Check your settings in /web-search.";
     throw new Error(`${providerName} Gemini (${status}): ${hint}`);
   }
 
@@ -1025,7 +1026,7 @@ async function runClaudeSearch(query: string, detail: SearchUse, selection: Clau
   if (saved.managedAuth) throw new Error(CLAUDE_AUTH_HINT);
   const { model, maxUses } = selection;
   if (!isClaudeModel(model) || !CLAUDE_SEARCH_LIMITS.some(limit => limit === maxUses)) {
-    throw new Error("Invalid Claude search model or limit. Run /search-setup.");
+    throw new Error("Invalid Claude search model or limit. Run /web-search.");
   }
   const location = region;
   const project = projectId;
@@ -1199,7 +1200,8 @@ async function chooseModel(
   const keep = `Keep ${current.model}`;
   const manual = "Enter a model ID manually…";
   const title = backend === "developer" ? `Model for ${tool} (catalog does not show Free Tier eligibility)` : `Model for ${tool}`;
-  const options = choices.filter(isSearchCandidate).map(choice => choice === current.model ? keep : choice);
+  const options = choices.filter(choice => choice !== current.model && isSearchCandidate(choice));
+  if (current.model && isSearchCandidate(current.model)) options.unshift(keep);
   const selected = await ctx.ui.select(warning ? `${title}\n${warning}` : title, [...options, manual]);
   if (selected === undefined) return;
   let model = selected === keep ? current.model : selected;
@@ -1232,7 +1234,7 @@ async function promptText(ctx: ExtensionCommandContext, title: string, current?:
 
 const TOOL_LABELS = { web_search: "Web Search", web_research: "Web Research", web_fetch: "Web Fetch" };
 async function searchSetup(_args: string, ctx: ExtensionCommandContext) {
-  if (!ctx.hasUI) return ctx.ui.notify("Run /search-setup in interactive Pi.", "error");
+  if (!ctx.hasUI) return ctx.ui.notify("Run /web-search in interactive Pi.", "error");
   let backend: Backend = activeBackend ?? "developer";
   let project = projectId;
   let location = region;
@@ -1523,117 +1525,120 @@ export default function (pi: ExtensionAPI) {
     pi.events.emit("nilskluewer:gcp-search:v1", (connection: ManagedConnection | null) => { result = connection; });
     return result;
   };
-  for (const name of ["search-setup", "setup-search"]) {
-    pi.registerCommand(name, { description: "Configure web search and test the connection.", handler: searchSetup });
+  function handleBackend(args: string, ctx: ExtensionCommandContext) {
+    const backend = args.trim().toLowerCase();
+    try {
+      if (!backend || backend === "status") {
+        ctx.ui.notify(activeBackend ? `Search backend: ${BACKEND_LABELS[activeBackend]}.` : "No search backend selected. Run /web-search.", "info");
+        return;
+      }
+      if (backend !== "developer" && backend !== "vertex") throw new Error("Usage: /web-search backend [developer|vertex|status]");
+      if (backend === "vertex" && !projectId) throw new Error("No Google Cloud project configured. Run /web-search.");
+      if (backend === "developer") resolveDeveloperKey(AGENT_DIR);
+      selectBackend(backend);
+      ctx.ui.notify(`Search backend: ${BACKEND_LABELS[backend]}.`, "info");
+    } catch (err) {
+      ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+    }
   }
 
-  pi.registerCommand("search-backend", {
-    description: "Show or select the Developer API or Google Cloud backend.",
-    handler: async (args, ctx) => {
-      const backend = args.trim().toLowerCase();
-      try {
-        if (!backend || backend === "status") {
-          ctx.ui.notify(activeBackend ? `Search backend: ${BACKEND_LABELS[activeBackend]}.` : "No search backend selected. Run /setup-search.", "info");
-          return;
-        }
-        if (backend !== "developer" && backend !== "vertex") throw new Error("Usage: /search-backend [developer|vertex|status]");
-        if (backend === "vertex" && !projectId) throw new Error("No Google Cloud project configured. Run /search-setup.");
-        if (backend === "developer") resolveDeveloperKey(AGENT_DIR);
-        selectBackend(backend);
-        ctx.ui.notify(`Search backend: ${BACKEND_LABELS[backend]}.`, "info");
-      } catch (err) {
-        ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+  function handleSetting(field: "model" | "thinking", args: string, ctx: ExtensionCommandContext) {
+    try {
+      const backend = requireBackend();
+      const input = args.trim().toLowerCase();
+      if (!input || input === "status") {
+        ctx.ui.notify((Object.keys(TOOL_KEYS) as ToolName[]).map((tool) => {
+          const claude = claudeSelection(backend, tool);
+          const value = claude
+            ? field === "model" ? `${claude.model} (max ${claude.maxUses} searches)` : "Not applicable (Claude)"
+            : toolSettings(backend, tool)[field] || "Not configured";
+          return `${tool}: ${value}`;
+        }).join(", "), "info");
+        return;
       }
-    },
-  });
-
-  for (const field of ["model", "thinking"] as const) {
-    pi.registerCommand(`search-${field}`, {
-      description: `Show the active settings or set a Gemini ${field} override.`,
-      handler: async (args, ctx) => {
-        try {
-          const backend = requireBackend();
-          const input = args.trim().toLowerCase();
-          if (!input || input === "status") {
-            ctx.ui.notify((Object.keys(TOOL_KEYS) as ToolName[]).map((tool) => {
-              const claude = claudeSelection(backend, tool);
-              const value = claude
-                ? field === "model" ? `${claude.model} (max ${claude.maxUses} searches)` : "Not applicable (Claude)"
-                : toolSettings(backend, tool)[field] || "Not configured";
-              return `${tool}: ${value}`;
-            }).join(", "), "info");
-            return;
-          }
-          const [name, value, ...extra] = input.split(/\s+/);
-          const usage = `Usage: /search-${field} <web_search|web_research|web_fetch> ${field === "thinking" ? `<${THINKING_LEVELS.join("|")}>` : "<gemini-model-id|default>"}`;
-          if (!Object.hasOwn(TOOL_KEYS, name) || !value || extra.length) throw new Error(usage);
-          const tool = name as ToolName;
-          let update: Partial<ToolSettings>;
-          if (field === "model" && (isModelId(value) || value === "default")) {
-            // "default" removes the saved override; only an explicit environment model can remain.
-            const model = value === "default" ? "" : value;
-            const effective = model || (backend === "vertex" ? environmentModels[TOOL_KEYS[tool]] : "");
-            update = thinkingLevels(effective).includes(toolSettings(backend, tool).thinking)
-              ? { model } : { model, thinking: "default" };
-          } else if (field === "thinking" && isThinkingLevel(value)) {
-            if (claudeSelection(backend, tool)) throw new Error("Thinking levels are only available for Gemini.");
-            const model = toolSettings(backend, tool).model;
-            if (!thinkingLevels(model).includes(value)) {
-              throw new Error(`${model} does not accept thinking level ${value}. Choose ${thinkingLevels(model).join(", ")}.`);
-            }
-            update = { thinking: value };
-          } else {
-            throw new Error(usage);
-          }
-          saveToolSettings(backend, { [tool]: update });
-          const setting = toolSettings(backend, tool);
-          ctx.ui.notify(`${tool}: ${setting[field] || "Not configured"}. Saved for future Pi sessions; effective on the next call.`, "info");
-        } catch (err) {
-          ctx.ui.notify(`Search setting not saved: ${err instanceof Error ? err.message : String(err)}`, "error");
+      const [name, value, ...extra] = input.split(/\s+/);
+      const usage = `Usage: /web-search ${field} <web_search|web_research|web_fetch> ${field === "thinking" ? `<${THINKING_LEVELS.join("|")}>` : "<gemini-model-id|default>"}`;
+      if (!Object.hasOwn(TOOL_KEYS, name) || !value || extra.length) throw new Error(usage);
+      const tool = name as ToolName;
+      let update: Partial<ToolSettings>;
+      if (field === "model" && (isModelId(value) || value === "default")) {
+        // "default" removes the saved override; only an explicit environment model can remain.
+        const model = value === "default" ? "" : value;
+        const effective = model || (backend === "vertex" ? environmentModels[TOOL_KEYS[tool]] : "");
+        update = thinkingLevels(effective).includes(toolSettings(backend, tool).thinking)
+          ? { model } : { model, thinking: "default" };
+      } else if (field === "thinking" && isThinkingLevel(value)) {
+        if (claudeSelection(backend, tool)) throw new Error("Thinking levels are only available for Gemini.");
+        const model = toolSettings(backend, tool).model;
+        if (!thinkingLevels(model).includes(value)) {
+          throw new Error(`${model} does not accept thinking level ${value}. Choose ${thinkingLevels(model).join(", ")}.`);
         }
-      },
-    });
+        update = { thinking: value };
+      } else {
+        throw new Error(usage);
+      }
+      saveToolSettings(backend, { [tool]: update });
+      const setting = toolSettings(backend, tool);
+      ctx.ui.notify(`${tool}: ${setting[field] || "Not configured"}. Saved for future Pi sessions; effective on the next call.`, "info");
+    } catch (err) {
+      ctx.ui.notify(`Search setting not saved: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   }
 
-  pi.registerCommand("search-pricing", {
-    description: "Show or set the Google Cloud search pricing tier: flex or standard.",
-    handler: async (args, ctx) => {
-      const choice = args.trim().toLowerCase();
-      if (activeBackend !== "vertex") {
-        ctx.ui.notify(activeBackend === "developer"
-          ? "Gemini Developer API uses Standard only. Standard does not mean free; check billing in AI Studio."
-          : "Choose a search backend with /setup-search.", choice === "flex" ? "error" : "info");
-        return;
-      }
-      if (choice === "flex") {
-        pricingPreference = "flex";
-        flexUnavailableForSession = false;
-        ctx.ui.notify(
-          "Gemini Search will prefer Flex pricing and fall back to standard if needed.",
-          "info",
-        );
-        return;
-      }
-      if (choice === "standard") {
-        pricingPreference = "standard";
-        ctx.ui.notify("Gemini Search will use standard pricing.", "info");
-        return;
-      }
-      if (choice === "" || choice === "status") {
-        const availability =
-          pricingPreference === "flex" && flexUnavailableForSession
-            ? "Flex is unavailable for this session; searches currently use standard."
-            : `Gemini Search pricing preference: ${pricingPreference}.`;
-        ctx.ui.notify(
-          `${availability} Use /search-pricing flex or /search-pricing standard.`,
-          "info",
-        );
-        return;
-      }
+  function handlePricing(args: string, ctx: ExtensionCommandContext) {
+    const choice = args.trim().toLowerCase();
+    if (activeBackend !== "vertex") {
+      ctx.ui.notify(activeBackend === "developer"
+        ? "Gemini Developer API uses Standard only. Standard does not mean free; check billing in AI Studio."
+        : "Choose a search backend with /web-search.", choice === "flex" ? "error" : "info");
+      return;
+    }
+    if (choice === "flex") {
+      pricingPreference = "flex";
+      flexUnavailableForSession = false;
       ctx.ui.notify(
-        "Usage: /search-pricing [flex|standard|status]",
-        "error",
+        "Gemini Search will prefer Flex pricing and fall back to standard if needed.",
+        "info",
       );
+      return;
+    }
+    if (choice === "standard") {
+      pricingPreference = "standard";
+      ctx.ui.notify("Gemini Search will use standard pricing.", "info");
+      return;
+    }
+    if (choice === "" || choice === "status") {
+      const availability =
+        pricingPreference === "flex" && flexUnavailableForSession
+          ? "Flex is unavailable for this session; searches currently use standard."
+          : `Gemini Search pricing preference: ${pricingPreference}.`;
+      ctx.ui.notify(
+        `${availability} Use /web-search pricing flex or /web-search pricing standard.`,
+        "info",
+      );
+      return;
+    }
+    ctx.ui.notify(
+      "Usage: /web-search pricing [flex|standard|status]",
+      "error",
+    );
+  }
+
+  const actions = ["setup", "backend", "model", "thinking", "pricing"];
+  pi.registerCommand("web-search", {
+    description: "Configure web search, test the connection, or adjust backend, model, thinking and pricing.",
+    getArgumentCompletions: (prefix) => {
+      const matches = actions.filter(action => action.startsWith(prefix));
+      return matches.length ? matches.map(value => ({ value, label: value })) : null;
+    },
+    handler: async (args, ctx) => {
+      const [action, ...parts] = args.trim().toLowerCase().split(/\s+/);
+      const input = parts.join(" ");
+      if ((!action || action === "setup") && !input) return searchSetup("", ctx);
+      if (action === "backend") return handleBackend(input, ctx);
+      if (action === "model" || action === "thinking") return handleSetting(action, input, ctx);
+      if (action === "pricing") return handlePricing(input, ctx);
+      ctx.ui.notify(`Usage: /web-search [${actions.join("|")}]`, "error");
     },
   });
 
